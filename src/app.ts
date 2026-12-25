@@ -1,6 +1,7 @@
+import { randomBytes } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { CommerceBackend } from "./backend/types.js";
-import { namespaceFromOrigin } from "./http.js";
+import { namespaceFromOrigin, platformProfile } from "./http.js";
 import { registerMcp } from "./mcp.js";
 import { type IdempotencyStore, InMemoryIdempotencyStore } from "./idempotency.js";
 import type { AccountResolver } from "./ucp/accounts.js";
@@ -10,9 +11,11 @@ import { registerCheckoutRoutes } from "./ucp/checkout-routes.js";
 import { InMemoryQuoteBook, type QuoteBook } from "./ucp/quote-book.js";
 import { registerCartRoutes } from "./ucp/cart-routes.js";
 import { errorResponse } from "./ucp/catalog.js";
+import { type PlatformKeyResolver, createProfileKeyResolver, verifyHttpRequestSignature } from "./ucp/http-signatures.js";
 import { businessProfile } from "./ucp/profile.js";
 import { type QuotePolicy, ThresholdQuotePolicy } from "./ucp/quote.js";
 import { servedQuoteSchema } from "./ucp/quote-schema.js";
+import { type QuoteSigner, normalizeProfileUrls } from "./ucp/quote-signing.js";
 import { registerCatalogRoutes } from "./ucp/routes.js";
 
 export interface AppOptions {
@@ -35,6 +38,14 @@ export interface AppOptions {
   quotationTtlMs?: number;
   /** Enables the admin routes (answer or withdraw cart quotes, issue out-of-band quotes) when set. */
   adminToken?: string;
+  /** Optional signer for attaching `quote.signature` (JWS JSON General Serialization over RFC 8785 JCS). */
+  quoteSigner?: QuoteSigner;
+  /** Discovery profile URLs signed inside `quote.signature` (defaults to `[${publicOrigin}/.well-known/ucp]`). */
+  profileUrls?: string[];
+  /** When true, reject unsigned /ucp requests with 401. When false (default), still verifies requests that send Signature headers. */
+  requireSignatures?: boolean;
+  /** Resolves a Platform's public JWKs (`keys[]`) for RFC 9421 verification (defaults to fetching `UCP-Agent` profile). */
+  platformKeys?: PlatformKeyResolver;
   now?: () => Date;
   logger?: boolean;
 }
@@ -71,10 +82,48 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   // Mirrors the proposed dev.ucp.common.quote (#929) under our own authority until it's released.
   const quoteCapability = `${namespace}.common.quote`;
   const quoteSchemaUrl = `${opts.publicOrigin}${SHOPPING_BASE}/schemas/quote.json`;
+  const platformKeys = opts.platformKeys ?? createProfileKeyResolver();
+  const internalMcpToken = randomBytes(32).toString("hex");
+  const now = opts.now ?? (() => new Date());
+
+  // RFC 9421 request signature verification for /ucp/* (excluding public /ucp/schemas/*).
+  app.addHook("preHandler", async (req, reply) => {
+    const pathname = req.url.split("?")[0] ?? req.url;
+    if (!pathname.startsWith(`${SHOPPING_BASE}/`) || pathname.startsWith(`${SHOPPING_BASE}/schemas/`)) return;
+    // Skip only the already-verified internal dispatch from /ucp/mcp -> REST route.
+    if (req.headers["x-ucp-internal-mcp"] === internalMcpToken) return;
+    const hasSig = req.headers["signature-input"] !== undefined || req.headers["signature"] !== undefined;
+    if (!opts.requireSignatures && !hasSig) return;
+    if (!hasSig) {
+      return reply.code(401).send(errorResponse("missing_signature", "RFC 9421 Signature-Input and Signature headers are required"));
+    }
+    const profileUrl = platformProfile(req);
+    if (!profileUrl) {
+      return reply.code(401).send(errorResponse("invalid_signature", 'UCP-Agent header with profile="https://..." is required to verify signatures'));
+    }
+    let keys;
+    try {
+      keys = await platformKeys(profileUrl);
+    } catch (err) {
+      return reply.code(401).send(errorResponse("key_unavailable", (err as Error).message));
+    }
+    const result = verifyHttpRequestSignature(req, keys, { now: now() });
+    if (!result.ok) {
+      return reply.code(401).send(errorResponse(result.code, result.detail));
+    }
+  });
+
+  const profileUrls = normalizeProfileUrls(opts.profileUrls ?? [`${opts.publicOrigin}/.well-known/ucp`]);
 
   app.get("/.well-known/ucp", async (_req, reply) => {
     reply.header("cache-control", "public, max-age=300");
-    return businessProfile({ publicOrigin: opts.publicOrigin, shoppingBase: SHOPPING_BASE, quoteCapability, quoteSchemaUrl });
+    return businessProfile({
+      publicOrigin: opts.publicOrigin,
+      shoppingBase: SHOPPING_BASE,
+      quoteCapability,
+      quoteSchemaUrl,
+      ...(opts.quoteSigner ? { keys: opts.quoteSigner.publicJwks, quoteSigningKids: opts.quoteSigner.kids } : {}),
+    });
   });
 
   app.get(`${SHOPPING_BASE}/schemas/quote.json`, async (_req, reply) => {
@@ -98,7 +147,9 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     quoteCapability,
     cartTtlMs: opts.cartTtlMs ?? 7 * DAY_MS,
     quotationTtlMs: opts.quotationTtlMs ?? 7 * DAY_MS,
-    now: opts.now ?? (() => new Date()),
+    now,
+    profileUrls,
+    ...(opts.quoteSigner ? { quoteSigner: opts.quoteSigner } : {}),
   };
   if (opts.adminToken) cartDeps.adminToken = opts.adminToken;
   registerCartRoutes(app, SHOPPING_BASE, cartDeps);
@@ -111,7 +162,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   });
 
   // UCP MCP binding over the same routes.
-  registerMcp(app, `${SHOPPING_BASE}/mcp`, SHOPPING_BASE);
+  registerMcp(app, `${SHOPPING_BASE}/mcp`, SHOPPING_BASE, undefined, internalMcpToken);
 
   return app;
 }

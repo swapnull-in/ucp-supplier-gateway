@@ -5,6 +5,7 @@ import { buildApp } from "../src/app.js";
 import { OccBackend } from "../src/backend/occ/client.js";
 import { buildMockOcc } from "../src/backend/occ/mock-server.js";
 import { SCOPE_CART_MANAGE, SCOPE_CATALOG_LOOKUP, SCOPE_CATALOG_SEARCH, SCOPE_CHECKOUT_MANAGE, SCOPE_ORDER_READ, StaticAccountResolver } from "../src/ucp/accounts.js";
+import { createMultiQuoteSigner, generateQuoteSigner } from "../src/ucp/quote-signing.js";
 
 let occ: FastifyInstance;
 let gateway: FastifyInstance;
@@ -26,6 +27,7 @@ beforeAll(async () => {
     publicOrigin: origin,
     vendorNamespace: "com.example.gateway",
     storefrontOrigin: "https://supplier.example",
+    quoteSigner: createMultiQuoteSigner([generateQuoteSigner("EdDSA"), generateQuoteSigner("ES256")]),
     adminToken: "admin-secret",
   });
   await gateway.listen({ port, host: "127.0.0.1" });
@@ -50,7 +52,7 @@ describe("conformance runner against the reference gateway", () => {
     const failures = results.filter((r) => r.outcome === "fail");
     expect(failures, formatReport(results)).toEqual([]);
     const r = byId(results);
-    for (const id of ["DISCOVERY", "Q-IDLE", "Q-QUOTED", "Q-ACCEPT", "Q-REPEAT", "Q-IMMUT", "Q-INVAL", "Q-REUSE", "Q-STALE", "Q-BOTH", "Q-WITHDRAW", "Q-OOB", "Q-CO", "Q-ORDER", "Q-DONE", "SCHEMA"]) {
+    for (const id of ["DISCOVERY", "Q-IDLE", "Q-QUOTED", "Q-ACCEPT", "Q-REPEAT", "Q-IMMUT", "Q-SIG", "Q-SIG-IMMUT", "Q-INVAL", "Q-REUSE", "Q-STALE", "Q-BOTH", "Q-WITHDRAW", "Q-OOB", "Q-CO", "Q-ORDER", "Q-DONE", "SCHEMA"]) {
       expect(r[id]?.outcome, `${id}: ${r[id]?.detail}`).toBe("pass");
     }
     expect(results.filter((x) => x.outcome === "n/a")).toHaveLength(6);
@@ -123,6 +125,49 @@ describe("conformance runner catches broken Businesses", () => {
     });
     const results = await runConformance({ ...config(), origin: proxy.origin, fetch: proxy.fetch });
     expect(results).toEqual([expect.objectContaining({ id: "DISCOVERY", outcome: "fail" })]);
+    await proxy.close();
+  });
+
+  it("fails Q-SIG when a signed quote is replayed under a different discovery profile URL", async () => {
+    const proxy = await proxyServer(origin, (body) => body);
+    const r = byId(await runConformance({ ...config(), origin: proxy.origin, fetch: proxy.fetch }));
+    expect(r["Q-SIG"]!.outcome).toBe("fail");
+    expect(r["Q-SIG"]!.detail).toContain("wrong_profile");
+    await proxy.close();
+  });
+
+  it("fails Q-SIG when a required key's signature is stripped from a multi-key quote", async () => {
+    const proxy = await proxyServer(origin, (body) => {
+      if (body.quote?.signature?.signatures?.length > 1) {
+        body.quote.signature.signatures = [body.quote.signature.signatures[0]];
+      }
+      return body;
+    });
+    const r = byId(await runConformance({ ...config(), fetch: proxy.fetch }));
+    expect(r["Q-SIG"]!.outcome).toBe("fail");
+    expect(r["Q-SIG"]!.detail).toContain("missing_required_signature");
+    await proxy.close();
+  });
+
+  it("skips Q-SIG cleanly for an unsigned Business", async () => {
+    const proxy = await proxyServer(origin, (body) => {
+      if (body.quote?.signature) delete body.quote.signature;
+      return body;
+    });
+    const r = byId(await runConformance({ ...config(), fetch: proxy.fetch }));
+    expect(r["Q-SIG"]!.outcome).toBe("skip");
+    expect(r["Q-SIG-IMMUT"]!.outcome).toBe("skip");
+    await proxy.close();
+  });
+
+  it("fails Q-SIG when the response subtotal differs from the signed payload", async () => {
+    const proxy = await proxyServer(origin, (body) => {
+      if (body.quote?.signature && typeof body.quote?.subtotal === "number") body.quote.subtotal += 1;
+      return body;
+    });
+    const r = byId(await runConformance({ ...config(), fetch: proxy.fetch }));
+    expect(r["Q-SIG"]!.outcome).toBe("fail");
+    expect(r["Q-SIG"]!.detail).toContain("mismatch");
     await proxy.close();
   });
 });

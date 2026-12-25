@@ -6,7 +6,7 @@ import type { ExternalQuote } from "./quote.js";
  * which a Buyer later accepts on a cart by `accepted_id` (#929 §4).
  */
 export interface QuoteBook {
-  issue(quote: Omit<ExternalQuote, "id">): Promise<ExternalQuote>;
+  issue(quote: Omit<ExternalQuote, "id"> & { id?: string }): Promise<ExternalQuote>;
   get(id: string): Promise<ExternalQuote | undefined>;
 }
 
@@ -14,8 +14,8 @@ export interface QuoteBook {
 export class InMemoryQuoteBook implements QuoteBook {
   readonly #quotes = new Map<string, ExternalQuote>();
 
-  async issue(quote: Omit<ExternalQuote, "id">): Promise<ExternalQuote> {
-    const issued = { ...quote, id: `qt_${randomUUID()}` };
+  async issue(quote: Omit<ExternalQuote, "id"> & { id?: string }): Promise<ExternalQuote> {
+    const issued: ExternalQuote = { ...quote, id: quote.id ?? `qt_${randomUUID()}` };
     this.#quotes.set(issued.id, issued);
     return issued;
   }

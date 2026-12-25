@@ -1,4 +1,5 @@
 import { TERMS_CAPABILITY } from "./checkout.js";
+import type { PublicJwk } from "./quote-signing.js";
 import { UCP_VERSION } from "./schemas.js";
 
 export interface ProfileOptions {
@@ -9,14 +10,27 @@ export interface ProfileOptions {
   /** Name of the quote extension capability (vendor-namespaced until #929 is released). */
   quoteCapability: string;
   quoteSchemaUrl: string;
+  /** Public JWKs published at top-level `keys[]` (2026-08-25 canonical field). */
+  keys?: readonly PublicJwk[];
+  /** Distinct `kid`s of keys used to sign quotations (per #929 Dec 2026 consensus). */
+  quoteSigningKids?: readonly string[];
 }
 
 const SPEC = `https://ucp.dev/${UCP_VERSION}/specification`;
 const SCHEMAS = `https://ucp.dev/${UCP_VERSION}/schemas`;
 
 /** The business profile served at /.well-known/ucp. */
-export function businessProfile({ publicOrigin, shoppingBase, quoteCapability, quoteSchemaUrl }: ProfileOptions) {
-  return {
+export function businessProfile({ publicOrigin, shoppingBase, quoteCapability, quoteSchemaUrl, keys, quoteSigningKids }: ProfileOptions) {
+  const quoteEntry: Record<string, unknown> = {
+    version: UCP_VERSION,
+    spec: "https://github.com/Universal-Commerce-Protocol/ucp/issues/929",
+    schema: quoteSchemaUrl,
+    extends: ["dev.ucp.shopping.cart", "dev.ucp.shopping.checkout", "dev.ucp.shopping.order"],
+  };
+  if (quoteSigningKids && quoteSigningKids.length > 0) {
+    quoteEntry.config = { quote_signing_kids: [...quoteSigningKids] };
+  }
+  const profile: Record<string, unknown> = {
     ucp: {
       version: UCP_VERSION,
       services: {
@@ -62,17 +76,12 @@ export function businessProfile({ publicOrigin, shoppingBase, quoteCapability, q
             extends: ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"],
           },
         ],
-        [quoteCapability]: [
-          {
-            version: UCP_VERSION,
-            spec: "https://github.com/Universal-Commerce-Protocol/ucp/issues/929",
-            schema: quoteSchemaUrl,
-            extends: ["dev.ucp.shopping.cart", "dev.ucp.shopping.checkout", "dev.ucp.shopping.order"],
-          },
-        ],
+        [quoteCapability]: [quoteEntry],
       },
       // Account buyers pay on invoice under payment terms, so no payment handlers are offered.
       payment_handlers: {},
     },
   };
+  if (keys && keys.length > 0) profile.keys = [...keys];
+  return profile;
 }

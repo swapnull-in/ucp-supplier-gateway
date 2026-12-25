@@ -75,7 +75,13 @@ function inputSchema(route: ToolRoute) {
 /** Statuses that are protocol errors under UCP's two-layer model; everything else is a result. */
 const PROTOCOL_ERROR_STATUSES = new Set([400, 401, 403, 409, 413, 429]);
 
-export function registerMcp(app: FastifyInstance, path: string, restBase: string, serverInfo = { name: "ucp-supplier-gateway", version: "0.2.3" }) {
+export function registerMcp(
+  app: FastifyInstance,
+  path: string,
+  restBase: string,
+  serverInfo = { name: "ucp-supplier-gateway", version: "0.3.0" },
+  internalDispatchToken?: string,
+) {
   app.post(path, async (req, reply) => {
     const authorization = req.headers.authorization;
     const headerKey = req.headers["idempotency-key"];
@@ -103,6 +109,7 @@ export function registerMcp(app: FastifyInstance, path: string, restBase: string
       }
 
       const headers: Record<string, string> = { "ucp-agent": `profile="${profile}"` };
+      if (internalDispatchToken) headers["x-ucp-internal-mcp"] = internalDispatchToken;
       if (authorization) headers.authorization = authorization;
       const key = args.meta?.["idempotency-key"] ?? (typeof headerKey === "string" ? headerKey : undefined);
       if (key) headers["idempotency-key"] = key;

@@ -8,6 +8,7 @@ import { buildApp } from "../src/app.js";
 import { OccBackend } from "../src/backend/occ/client.js";
 import { buildMockOcc } from "../src/backend/occ/mock-server.js";
 import { SCOPE_CART_MANAGE, SCOPE_CHECKOUT_MANAGE, SCOPE_ORDER_READ, StaticAccountResolver } from "../src/ucp/accounts.js";
+import { generateQuoteSigner } from "../src/ucp/quote-signing.js";
 
 // Runs the published single-file CLI (conformance/package/dist/cli.js), as npx or the GitHub
 // Action would, against a live gateway. `pnpm build:conformance` produces it.
@@ -31,6 +32,7 @@ beforeAll(async () => {
     publicOrigin: origin,
     vendorNamespace: "com.example.gateway",
     storefrontOrigin: "https://supplier.example",
+    quoteSigner: generateQuoteSigner("EdDSA"),
     adminToken: "admin-secret",
   });
   await gateway.listen({ port, host: "127.0.0.1" });
@@ -47,7 +49,7 @@ describe.runIf(existsSync(CLI))("published CLI bundle", () => {
       "--admin-token", "admin-secret", "--account-id", "acme_industrial", "--place-orders", "--json"]);
     const results = JSON.parse(stdout) as { outcome: string }[];
     expect(results.filter((r) => r.outcome === "fail")).toEqual([]);
-    expect(results.filter((r) => r.outcome === "pass")).toHaveLength(16);
+    expect(results.filter((r) => r.outcome === "pass")).toHaveLength(18);
   });
 
   it("exits 2 on bad usage", async () => {

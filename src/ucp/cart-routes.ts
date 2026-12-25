@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { BuyerAccount, CommerceBackend } from "../backend/types.js";
 import { authenticate, requirePlatform } from "../http.js";
@@ -8,6 +9,7 @@ import { type Cart, type CartStore, toUcpCart } from "./cart.js";
 import { errorResponse } from "./catalog.js";
 import { type ExternalQuote, type QuotePolicy, type QuoteRequest, advanceQuote, answerPending, withdrawQuote } from "./quote.js";
 import type { QuoteBook } from "./quote-book.js";
+import { type QuoteSigner, buildQuoteStatement } from "./quote-signing.js";
 
 export interface CartDeps {
   backend: CommerceBackend;
@@ -21,6 +23,9 @@ export interface CartDeps {
   cartTtlMs: number;
   quotationTtlMs: number;
   now: () => Date;
+  /** Optional signer and discovery profile URLs for signing issued quotations. */
+  quoteSigner?: QuoteSigner;
+  profileUrls?: readonly string[];
   /** Enables the Business-side admin routes (answer, withdraw, issue quotations) when set. */
   adminToken?: string;
 }
@@ -137,7 +142,12 @@ export function registerCartRoutes(app: FastifyInstance, base: string, deps: Car
           if (subtotal !== undefined) answer.subtotal = subtotal as number;
           if (typeof message === "string") answer.message = message;
           const priced = status === "quoted" ? priceLines(cart.lines, await deps.backend.getProducts(cart.lines.map((l) => l.itemId), ownerAccount(cart.owner))) : undefined;
-          cart.quote = answerPending(cart.quote, answer, deps.now(), deps.quotationTtlMs, priced?.subtotal);
+          const accountId = ownerAccount(cart.owner)?.id ?? cart.owner;
+          const signInput =
+            status === "quoted" && priced && deps.quoteSigner && deps.profileUrls && deps.profileUrls.length > 0
+              ? { accountId, currency: priced.currency, lines: cart.lines, signer: deps.quoteSigner, profileUrls: deps.profileUrls }
+              : undefined;
+          cart.quote = answerPending(cart.quote, answer, deps.now(), deps.quotationTtlMs, priced?.subtotal, signInput);
         } catch (err) {
           return reply.code(409).send(errorResponse("invalid_state", (err as Error).message));
         }
@@ -165,14 +175,37 @@ export function registerCartRoutes(app: FastifyInstance, base: string, deps: Car
         if (priced.lines.length !== parsed.lines.length || priced.currency !== currency) {
           return reply.code(400).send(errorResponse("invalid_request", `Every line must be orderable for ${account_id} and priced in ${currency}`));
         }
+        const expiresAt = new Date(deps.now().getTime() + hours * 3600_000);
+        const quoteId = `qt_${randomUUID()}`;
+        const signature =
+          deps.quoteSigner && deps.profileUrls && deps.profileUrls.length > 0
+            ? deps.quoteSigner.sign(
+                buildQuoteStatement({
+                  id: quoteId,
+                  accountId: account_id,
+                  currency,
+                  subtotal: subtotal as number,
+                  lines: parsed.lines,
+                  expiresAt,
+                  profileUrls: deps.profileUrls,
+                }),
+              )
+            : undefined;
         const quote = await deps.quoteBook.issue({
+          id: quoteId,
           accountId: account_id,
           binding: lineBinding({ currency, lines: parsed.lines }),
           subtotal: subtotal as number,
           listSubtotal: priced.subtotal,
-          expiresAt: new Date(deps.now().getTime() + hours * 3600_000),
+          expiresAt,
+          ...(signature ? { signature } : {}),
         });
-        return reply.code(201).send({ id: quote.id, subtotal: quote.subtotal, expires_at: quote.expiresAt.toISOString() });
+        return reply.code(201).send({
+          id: quote.id,
+          subtotal: quote.subtotal,
+          expires_at: quote.expiresAt.toISOString(),
+          ...(quote.signature ? { signature: quote.signature } : {}),
+        });
       },
     );
   }
@@ -213,7 +246,13 @@ async function ownCart(id: string, owner: string, deps: CartDeps): Promise<Cart 
   return cart;
 }
 
-export function quoteContext(deps: Pick<CartDeps, "quotationTtlMs" | "quotePolicy">, priced: ReturnType<typeof priceLines>, caller: Caller, now: Date, external?: ExternalQuote) {
+export function quoteContext(
+  deps: Pick<CartDeps, "quotationTtlMs" | "quotePolicy" | "quoteSigner" | "profileUrls">,
+  priced: ReturnType<typeof priceLines>,
+  caller: Caller,
+  now: Date,
+  external?: ExternalQuote,
+) {
   return {
     resolveExternal: (id: string) => (external?.id === id ? external : undefined),
     binding: lineBinding(priced),
@@ -222,6 +261,10 @@ export function quoteContext(deps: Pick<CartDeps, "quotationTtlMs" | "quotePolic
     now,
     quotationTtlMs: deps.quotationTtlMs,
     policy: deps.quotePolicy,
+    currency: priced.currency,
+    lines: priced.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })),
+    ...(deps.quoteSigner ? { signer: deps.quoteSigner } : {}),
+    ...(deps.profileUrls ? { profileUrls: deps.profileUrls } : {}),
   };
 }
 

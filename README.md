@@ -45,6 +45,8 @@ Protocol behaviour that's implemented and tested:
 - **Access control:** carts and quotes are scoped to the buyer account; other accounts get
   `not_found`. Quoting requires a linked account (`identity_required` otherwise).
 - **Money** is always integer minor units; decimal backend prices convert without float maths.
+- **Quote signing (`quote.signature`):** JWS JSON General Serialization over RFC 8785 canonical JSON, keys published in `/.well-known/ucp` `keys[]`, selected by (`kid`, `alg`), binding `profile_urls` (configured via `QUOTE_SIGNING_JWK`, `QUOTE_SIGNING_ALG`, and `PROFILE_URLS`).
+- **RFC 9421 request signature verification:** verifies `Signature-Input`, `Signature`, and RFC 9530 `Content-Digest` (`ES256`, `ES384`, `EdDSA`, plus WBA `signature-agent;key="<label>"`) whenever signature headers are present, and rejects unsigned requests with `401` when `REQUIRE_SIGNATURES=1`.
 
 ## Quick start
 
@@ -52,7 +54,7 @@ Requires Node.js 22+ and pnpm.
 
 ```bash
 pnpm install
-pnpm test          # 117 tests, including schema conformance and a real MCP client
+pnpm test          # 139 tests, including schema conformance, quote signing, RFC 9421 and a real MCP client
 pnpm start         # mock SAP OCC on :9002, gateway on :8080
 ```
 
@@ -157,7 +159,7 @@ npx ucp-quote-conformance --origin https://business.example --token <buyer acces
 or in CI, as a GitHub Action:
 
 ```yaml
-- uses: swapnull-in/ucp-supplier-gateway@v0.2.3
+- uses: swapnull-in/ucp-supplier-gateway@v0.3.0
   with:
     origin: https://business.example
     token: ${{ secrets.UCP_TEST_BUYER_TOKEN }}
@@ -180,6 +182,7 @@ pnpm conformance --origin https://business.example --token <buyer access token> 
 | `DISCOVERY`, `SCHEMA` | Cart and the extension are advertised; every cart response validates against the #930 draft schema |
 | `Q-IDLE`, `Q-QUOTED`, `Q-ACCEPT`, `Q-REPEAT`, `Q-IMMUT` | Idle `{}`; quotation shape; accept by id with exactly one signed `quote` totals entry; repeat is a no-op; ids are immutable |
 | `Q-INVAL`, `Q-REUSE`, `Q-STALE`, `Q-BOTH` | Quantity changes invalidate; invalidated or unknown ids fail closed with `quote_changed`; proposal plus `accepted_id` gets `quote_unavailable` |
+| `Q-SIG`, `Q-SIG-IMMUT` | Optional signed quotes (`#929` Dec 2026 thread): JWS JSON General Serialization over RFC 8785 JCS, keys from profile `keys[]` selected by (`kid`, `alg`), `profile_urls` binding, required `quote_signing_kids`, and unchanged signature across `quoted` → `accepted` → `GET` (skips cleanly if unsigned) |
 | `Q-WITHDRAW`, `Q-OOB` | Withdrawal keeps id and subtotal; out-of-band quotations bind by items, quantities and currency (needs Business hooks) |
 | `Q-CO` | Cart to Checkout keeps a quoted and an accepted quotation's id and status, with one `quote` totals entry (needs Checkout; the test checkouts are canceled afterwards) |
 | `Q-ORDER`, `Q-DONE` | The Order carries only the accepted quotation's `{id, subtotal}`; completing while quoted leaves no Order quote (needs `--place-orders`) |
@@ -188,7 +191,7 @@ The test token needs `dev.ucp.shopping.checkout:manage` (and `dev.ucp.shopping.o
 the Order vectors); without it the checkout vectors are skipped, not failed. Vectors that can't be
 observed from outside (expiry over time, currency or unit changes, Platform behaviour) are
 reported **N/A with the reason**, never as passes. It exits non-zero on any failure, so it can gate
-CI. Against this gateway with `--place-orders`: 16 passed, 0 failed, 6 not observable.
+CI. Against this gateway with `--place-orders`: 18 passed, 0 failed, 6 not observable.
 The runner is tested against deliberately broken Businesses (silent invalidation, duplicate totals
 entries, quote state leaking onto the Order, a missing capability) to make sure it fails them.
 
@@ -229,7 +232,8 @@ passes UCP authority binding.
   checking against a 2205 sandbox.
 - **Identity linking is stubbed:** static tokens map to buyer accounts. Production needs a UCP
   identity-linking OAuth server.
-- **No request signature verification** (RFC 9421) yet.
+- **Quote signing uses an ephemeral key by default in the demo.** Set `QUOTE_SIGNING_JWK` in production so keys persist across restarts.
+- **RFC 9421 request signatures are verified when present, and opt-in enforced.** Set `REQUIRE_SIGNATURES=1` to reject unsigned requests; `/.well-known/ucp` stays public.
 - **In-memory stores** for carts, checkouts, orders and idempotency keys; production needs Postgres.
 - **On-account payment only.** No payment handlers; a complete that sends a payment instrument is
   refused with `payment_failed` rather than invoiced. No tax or shipping calculation

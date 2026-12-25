@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PricingMessage } from "../pricing.js";
+import { type QuoteSignature, type QuoteSigner, buildQuoteStatement } from "./quote-signing.js";
 
 // The quote extension proposed in UCP #929 (draft schema: PR #930): a `quote` property on Cart
 // with an open status vocabulary, Buyer `proposal` / `accepted_id`, and Business authority over
@@ -27,6 +28,8 @@ export interface QuoteState {
   listSubtotal?: number;
   /** A change the Buyer didn't ask for (e.g. a withdrawal), reported once as `quote_changed`. */
   notice?: string;
+  /** JWS JSON General Serialization over the immutable terms, signed once at issue (optional). */
+  signature?: QuoteSignature;
 }
 
 /** A quotation the Business issued outside any cart (sales desk, CPQ, email), accepted by id. */
@@ -38,6 +41,8 @@ export interface ExternalQuote {
   /** The account's subtotal for the bound lines when the quotation was issued (see `repriceDown`). */
   listSubtotal: number;
   expiresAt: Date;
+  /** JWS JSON General Serialization over the immutable terms, signed once at issue (optional). */
+  signature?: QuoteSignature;
 }
 
 export interface QuoteRequest {
@@ -98,6 +103,11 @@ export interface QuoteContext {
   policy: QuotePolicy;
   /** Resolves an `accepted_id` the cart didn't issue (an out-of-band quotation), if any. */
   resolveExternal?: (id: string) => ExternalQuote | undefined;
+  /** Optional signer and context for signing newly issued quotations (see `quote-signing.ts`). */
+  currency?: string;
+  lines?: readonly { itemId: string; quantity: number }[];
+  signer?: QuoteSigner;
+  profileUrls?: readonly string[];
 }
 
 const OPEN: ReadonlySet<QuoteStatus | undefined> = new Set(["pending", "quoted", "accepted"]);
@@ -134,10 +144,14 @@ function repriceDown(result: { state: QuoteState; messages: PricingMessage[] }, 
   const listSubtotal = state.listSubtotal ?? ctx.currentSubtotal;
   if (ctx.currentSubtotal >= Math.min(state.subtotal, listSubtotal)) return { state: { ...state, listSubtotal }, messages };
   const expiresAt = state.status === "quoted" && state.expiresAt ? state.expiresAt : new Date(ctx.now.getTime() + ctx.quotationTtlMs);
-  const next: QuoteState = { ...state, status: "quoted", id: newQuoteId(), subtotal: ctx.currentSubtotal, listSubtotal: ctx.currentSubtotal, expiresAt };
-  // The old message and acceptance belonged to the old quotation.
+  const id = newQuoteId();
+  const signature = maybeSign(ctx, { id, subtotal: ctx.currentSubtotal, expiresAt });
+  const next: QuoteState = { ...state, status: "quoted", id, subtotal: ctx.currentSubtotal, listSubtotal: ctx.currentSubtotal, expiresAt };
+  // The old message, acceptance and signature belonged to the old quotation id.
   delete next.acceptedId;
   delete next.message;
+  if (signature) next.signature = signature;
+  else delete next.signature;
   return {
     state: next,
     messages: [...messages, changed(`The current price for these line items fell below quotation ${state.id}, so it was re-issued at the lower price as ${next.id}; accept the new id to apply it.`)],
@@ -175,12 +189,18 @@ function applyRequest(prev: QuoteState, req: QuoteRequest | undefined, ctx: Quot
     const base: QuoteState = { proposal, binding: ctx.binding };
     if (decision.message) base.message = decision.message;
     switch (decision.decision) {
-      case "quote":
-        state = { ...base, status: "quoted", id: newQuoteId(), subtotal: decision.subtotal, listSubtotal: ctx.currentSubtotal, expiresAt: new Date(ctx.now.getTime() + ctx.quotationTtlMs) };
+      case "quote": {
+        const id = newQuoteId();
+        const expiresAt = new Date(ctx.now.getTime() + ctx.quotationTtlMs);
+        const signature = maybeSign(ctx, { id, subtotal: decision.subtotal, expiresAt });
+        state = { ...base, status: "quoted", id, subtotal: decision.subtotal, listSubtotal: ctx.currentSubtotal, expiresAt, ...(signature ? { signature } : {}) };
         break;
+      }
       case "accept": {
         const id = newQuoteId();
-        state = { ...base, status: "accepted", id, subtotal: decision.subtotal, listSubtotal: ctx.currentSubtotal };
+        const expiresAt = new Date(ctx.now.getTime() + ctx.quotationTtlMs);
+        const signature = maybeSign(ctx, { id, subtotal: decision.subtotal, expiresAt });
+        state = { ...base, status: "accepted", id, subtotal: decision.subtotal, listSubtotal: ctx.currentSubtotal, ...(signature ? { expiresAt, signature } : {}) };
         break;
       }
       case "review":
@@ -215,7 +235,15 @@ function applyRequest(prev: QuoteState, req: QuoteRequest | undefined, ctx: Quot
         return { state, messages };
       }
       // Its list subtotal is the one recorded at issue, so a stale quotation is caught on accept (#930 review).
-      state = { status: "accepted", id: external.id, subtotal: external.subtotal, listSubtotal: external.listSubtotal, acceptedId: external.id, binding: ctx.binding };
+      state = {
+        status: "accepted",
+        id: external.id,
+        subtotal: external.subtotal,
+        listSubtotal: external.listSubtotal,
+        acceptedId: external.id,
+        binding: ctx.binding,
+        ...(external.signature ? { expiresAt: external.expiresAt, signature: external.signature } : {}),
+      };
       return { state, messages };
     }
     messages.push(changed(`Quotation ${req.accepted_id} can't be accepted: it is unknown, superseded, expired or for different line items.`));
@@ -231,6 +259,8 @@ export function answerPending(
   ttlMs: number,
   /** The account's current subtotal for the proposal's lines, recorded as the quotation's list. */
   listSubtotal?: number,
+  /** Optional signing input to attach a JWS signature at issue. */
+  signInput?: { accountId: string; currency: string; lines: readonly { itemId: string; quantity: number }[]; signer: QuoteSigner; profileUrls: readonly string[] },
 ): QuoteState {
   if (prev.status !== "pending") throw new Error(`No pending proposal (status: ${prev.status ?? "idle"})`);
   const next: QuoteState = { ...prev, status: answer.status };
@@ -241,6 +271,19 @@ export function answerPending(
     next.subtotal = answer.subtotal;
     if (listSubtotal !== undefined) next.listSubtotal = listSubtotal;
     next.expiresAt = new Date(now.getTime() + ttlMs);
+    if (signInput) {
+      next.signature = signInput.signer.sign(
+        buildQuoteStatement({
+          id: next.id,
+          accountId: signInput.accountId,
+          currency: signInput.currency,
+          subtotal: next.subtotal,
+          lines: signInput.lines,
+          expiresAt: next.expiresAt,
+          profileUrls: signInput.profileUrls,
+        }),
+      );
+    }
   }
   return next;
 }
@@ -265,12 +308,29 @@ export function toUcpQuote(state: QuoteState): Record<string, unknown> {
   const out: Record<string, unknown> = { status: state.status };
   if (state.id) out.id = state.id;
   if (state.subtotal !== undefined) out.subtotal = state.subtotal;
-  if (state.expiresAt && state.status === "quoted") out.expires_at = state.expiresAt.toISOString();
+  // In signed mode, carry expires_at on accepted/withdrawn/expired too so verifiers can match the signed statement.
+  if (state.expiresAt && (state.status === "quoted" || state.signature)) out.expires_at = state.expiresAt.toISOString();
   if (state.message) out.message = state.message;
   // proposal / accepted_id are echoed while the cycle they belong to is open.
   if (state.proposal) out.proposal = state.proposal;
   if (state.acceptedId) out.accepted_id = state.acceptedId;
+  if (state.signature) out.signature = state.signature;
   return out;
+}
+
+function maybeSign(ctx: QuoteContext, issued: { id: string; subtotal: number; expiresAt: Date }): QuoteSignature | undefined {
+  if (!ctx.signer || !ctx.currency || !ctx.lines || !ctx.profileUrls || ctx.profileUrls.length === 0) return undefined;
+  return ctx.signer.sign(
+    buildQuoteStatement({
+      id: issued.id,
+      accountId: ctx.accountId,
+      currency: ctx.currency,
+      subtotal: issued.subtotal,
+      lines: ctx.lines,
+      expiresAt: issued.expiresAt,
+      profileUrls: ctx.profileUrls,
+    }),
+  );
 }
 
 function newQuoteId(): string {
