@@ -63,6 +63,14 @@ export class InMemoryCheckoutStore implements CheckoutStore {
   }
 }
 
+export interface OrderFulfillmentEvent {
+  id: string;
+  occurred_at: string;
+  type: string;
+  line_items: { id: string; quantity: number }[];
+  description?: string;
+}
+
 export interface Order {
   id: string;
   owner: string;
@@ -75,12 +83,15 @@ export interface Order {
   acceptedTerm: PaymentTerm;
   /** Backend ERP/OCC order code returned by `placeOrder`, when configured. */
   backendOrderRef?: string;
+  /** Append-only fulfillment events (shipped, delivered, ...). */
+  fulfillmentEvents?: OrderFulfillmentEvent[];
   createdAt: Date;
 }
 
 export interface OrderStore {
   create(order: Omit<Order, "id">): Promise<Order>;
   get(id: string): Promise<Order | undefined>;
+  save?(order: Order): Promise<void>;
 }
 
 export class InMemoryOrderStore implements OrderStore {
@@ -94,6 +105,10 @@ export class InMemoryOrderStore implements OrderStore {
 
   async get(id: string): Promise<Order | undefined> {
     return this.#orders.get(id);
+  }
+
+  async save(order: Order): Promise<void> {
+    this.#orders.set(order.id, order);
   }
 }
 
@@ -261,19 +276,30 @@ export function toUcpOrder(order: Order, opts: CheckoutRendering) {
     [TERMS_CAPABILITY]: [{ version: UCP_VERSION }],
   };
   if (order.quote) capabilities[opts.quoteCapability] = [{ version: UCP_VERSION }];
+  const events = order.fulfillmentEvents ?? [];
+  const fulfilledByLine = new Map<string, number>();
+  for (const evt of events) {
+    if (evt.type === "shipped" || evt.type === "delivered") {
+      for (const li of evt.line_items) fulfilledByLine.set(li.id, (fulfilledByLine.get(li.id) ?? 0) + li.quantity);
+    }
+  }
   const body: Record<string, unknown> = {
     ucp: { version: UCP_VERSION, capabilities },
     id: order.id,
     checkout_id: order.checkoutId,
     permalink_url: orderPermalink(opts.storefrontOrigin, order.id),
-    line_items: order.lines.map((l) => ({
-      id: l.id,
-      item: { id: l.itemId, title: l.title, price: l.unitPrice.amount },
-      quantity: { original: l.quantity, total: l.quantity, fulfilled: 0 },
-      totals: [{ type: "subtotal", amount: l.subtotal.amount }],
-      status: "processing",
-    })),
-    fulfillment: { expectations: [], events: [] },
+    line_items: order.lines.map((l) => {
+      const fulfilled = Math.min(l.quantity, fulfilledByLine.get(l.id) ?? 0);
+      const status = l.quantity === 0 ? "removed" : fulfilled >= l.quantity ? "fulfilled" : fulfilled > 0 ? "partial" : "processing";
+      return {
+        id: l.id,
+        item: { id: l.itemId, title: l.title, price: l.unitPrice.amount },
+        quantity: { original: l.quantity, total: l.quantity, fulfilled },
+        totals: [{ type: "subtotal", amount: l.subtotal.amount }],
+        status,
+      };
+    }),
+    fulfillment: { expectations: [], events },
     currency: order.currency,
     totals: order.totals,
     payment: { accepted_term: order.acceptedTerm },

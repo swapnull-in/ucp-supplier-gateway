@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { priceLines } from "../pricing.js";
 import { SCOPE_CHECKOUT_MANAGE, SCOPE_ORDER_READ } from "./accounts.js";
@@ -6,6 +7,7 @@ import {
   type Checkout,
   type CheckoutStore,
   DEFAULT_TERM_ID,
+  type OrderFulfillmentEvent,
   type OrderStore,
   TERM_OFFERS,
   paymentTerm,
@@ -14,6 +16,7 @@ import {
   toUcpOrder,
 } from "./checkout.js";
 import { errorResponse } from "./catalog.js";
+import { type WebhookSigner, sendOrderWebhook } from "./order-webhooks.js";
 import { type QuoteRequest, advanceQuote } from "./quote.js";
 
 export interface CheckoutDeps extends CartDeps {
@@ -23,6 +26,13 @@ export interface CheckoutDeps extends CartDeps {
   checkoutTtlMs: number;
   /** When true and `backend.placeOrder` exists, Complete returns `complete_in_progress` and finishes asynchronously. */
   asyncPlaceOrder?: boolean;
+  /** Optional signer for RFC 9421 outbound order event webhooks. */
+  webhookSigner?: WebhookSigner;
+  /** Business profile URL advertised in webhook `UCP-Agent` headers. */
+  businessProfileUrl?: string;
+  /** Test-only override for sending webhooks to local http:// receivers. */
+  webhookFetch?: typeof fetch;
+  allowInsecureWebhookHttp?: boolean;
 }
 
 interface CheckoutBody {
@@ -257,4 +267,46 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
     if (!order || order.owner !== caller.owner) return reply.code(404).send(errorResponse("not_found", "Order not found"));
     return toUcpOrder(order, rendering);
   });
+
+  if (deps.adminToken) {
+    // Stands in for SAP webhookservices notifications: appends a fulfillment event, updates the
+    // order snapshot, and optionally pushes an RFC 9421-signed full-snapshot webhook.
+    app.post<{
+      Params: { id: string };
+      Body: { type?: unknown; line_items?: unknown; description?: unknown; webhook_url?: unknown };
+    }>(`/admin/orders/:id/events`, async (req, reply) => {
+      if (req.headers["x-admin-token"] !== deps.adminToken) return reply.code(401).send(errorResponse("unauthorized", "Admin token required"));
+      const order = await deps.orders.get(req.params.id);
+      if (!order) return reply.code(404).send(errorResponse("not_found", "Order not found"));
+      const { type, line_items, description, webhook_url } = req.body ?? {};
+      if (typeof type !== "string" || type.length === 0 || !Array.isArray(line_items)) {
+        return reply.code(400).send(errorResponse("invalid_request", "type and line_items[] are required"));
+      }
+      const event: OrderFulfillmentEvent = {
+        id: `evt_${randomUUID()}`,
+        occurred_at: deps.now().toISOString(),
+        type,
+        line_items: line_items as { id: string; quantity: number }[],
+        ...(typeof description === "string" ? { description } : {}),
+      };
+      order.fulfillmentEvents = [...(order.fulfillmentEvents ?? []), event];
+      if (deps.orders.save) await deps.orders.save(order);
+      const snapshot = toUcpOrder(order, rendering);
+
+      let webhook;
+      if (typeof webhook_url === "string" && deps.webhookSigner && deps.businessProfileUrl) {
+        webhook = await sendOrderWebhook({
+          webhookUrl: webhook_url,
+          businessProfileUrl: deps.businessProfileUrl,
+          order: snapshot,
+          signer: deps.webhookSigner,
+          eventId: event.id,
+          now: deps.now(),
+          ...(deps.webhookFetch ? { fetch: deps.webhookFetch } : {}),
+          ...(deps.allowInsecureWebhookHttp ? { allowInsecureHttp: true } : {}),
+        });
+      }
+      return reply.code(200).send({ order: snapshot, event, ...(webhook ? { webhook } : {}) });
+    });
+  }
 }

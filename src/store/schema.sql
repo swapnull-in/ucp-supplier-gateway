@@ -42,9 +42,10 @@ CREATE TABLE IF NOT EXISTS orders (
   lines             JSONB NOT NULL,
   totals            JSONB NOT NULL,
   quote             JSONB,
-  accepted_term     JSONB NOT NULL,
-  backend_order_ref TEXT,
-  created_at        TIMESTAMPTZ NOT NULL
+  accepted_term      JSONB NOT NULL,
+  backend_order_ref  TEXT,
+  fulfillment_events JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at         TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS orders_owner_idx ON orders (owner);
 CREATE UNIQUE INDEX IF NOT EXISTS orders_checkout_uidx ON orders (checkout_id);

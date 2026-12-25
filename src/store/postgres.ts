@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { type BeginResult, IDEMPOTENCY_TTL_MS, type IdempotencyStore } from "../idempotency.js";
 import type { LineRequest, PricedLine } from "../pricing.js";
 import type { Cart, CartStore } from "../ucp/cart.js";
-import type { Checkout, CheckoutState, CheckoutStore, Order, OrderStore, PaymentTerm, Total } from "../ucp/checkout.js";
+import type { Checkout, CheckoutState, CheckoutStore, Order, OrderFulfillmentEvent, OrderStore, PaymentTerm, Total } from "../ucp/checkout.js";
 import type { ExternalQuote, QuoteState } from "../ucp/quote.js";
 import type { QuoteBook } from "../ucp/quote-book.js";
 import type { QuoteSignature } from "../ucp/quote-signing.js";
@@ -197,6 +197,7 @@ interface OrderRow {
   quote: { id: string; subtotal: number } | null;
   accepted_term: PaymentTerm;
   backend_order_ref?: string | null;
+  fulfillment_events?: OrderFulfillmentEvent[];
   created_at: Date | string;
 }
 
@@ -206,8 +207,8 @@ export class PostgresOrderStore implements OrderStore {
   async create(order: Omit<Order, "id">): Promise<Order> {
     const id = `ord_${randomUUID()}`;
     await this.db.query(
-      `INSERT INTO orders (id, owner, checkout_id, currency, lines, totals, quote, accepted_term, backend_order_ref, created_at)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10)`,
+      `INSERT INTO orders (id, owner, checkout_id, currency, lines, totals, quote, accepted_term, backend_order_ref, fulfillment_events, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11)`,
       [
         id,
         order.owner,
@@ -217,7 +218,8 @@ export class PostgresOrderStore implements OrderStore {
         JSON.stringify(order.totals),
         order.quote ? JSON.stringify(order.quote) : null,
         JSON.stringify(order.acceptedTerm),
-        (order as { backendOrderRef?: string }).backendOrderRef ?? null,
+        order.backendOrderRef ?? null,
+        JSON.stringify(order.fulfillmentEvents ?? []),
         order.createdAt.toISOString(),
       ],
     );
@@ -238,8 +240,16 @@ export class PostgresOrderStore implements OrderStore {
       ...(r.quote !== null ? { quote: r.quote } : {}),
       acceptedTerm: r.accepted_term,
       ...(r.backend_order_ref ? { backendOrderRef: r.backend_order_ref } : {}),
+      ...(r.fulfillment_events && r.fulfillment_events.length > 0 ? { fulfillmentEvents: r.fulfillment_events } : {}),
       createdAt: toDate(r.created_at),
     };
+  }
+
+  async save(order: Order): Promise<void> {
+    await this.db.query(
+      `UPDATE orders SET fulfillment_events = $2::jsonb, backend_order_ref = $3 WHERE id = $1`,
+      [order.id, JSON.stringify(order.fulfillmentEvents ?? []), order.backendOrderRef ?? null],
+    );
   }
 }
 

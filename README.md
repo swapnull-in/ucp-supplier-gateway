@@ -49,6 +49,7 @@ Protocol behaviour that's implemented and tested:
 - **RFC 9421 request signature verification:** verifies `Signature-Input`, `Signature`, and RFC 9530 `Content-Digest` (`ES256`, `ES384`, `EdDSA`, plus WBA `signature-agent;key="<label>"`) whenever signature headers are present, and rejects unsigned requests with `401` when `REQUIRE_SIGNATURES=1`.
 - **Postgres-ready stores (`src/store/`):** `PostgresCartStore`, `PostgresCheckoutStore`, `PostgresOrderStore`, `PostgresQuoteBook`, and `PostgresIdempotencyStore` with `src/store/schema.sql` (including fail-closed `503` when the idempotency store fails).
 - **OCC order placement & async completion:** `OccBackend.placeOrder()` calls OCC v2 carts/entries/costcenter/orders with idempotency keys; set `ASYNC_PLACE_ORDER=1` to return `complete_in_progress` (without `order`) while backend placement finishes.
+- **Signed outbound order webhooks (`src/ucp/order-webhooks.ts`):** `POST /admin/orders/:id/events` appends fulfillment events, updates line `fulfilled` / `status`, and pushes full-snapshot RFC 9421-signed webhooks with `Webhook-Id`, `Webhook-Timestamp`, and retry backoff.
 
 ## Quick start
 
@@ -56,7 +57,7 @@ Requires Node.js 22+ and pnpm.
 
 ```bash
 pnpm install
-pnpm test          # 145 tests, including schema conformance, quote signing, RFC 9421, Postgres stores, async checkout and MCP
+pnpm test          # 148 tests, including schema conformance, quote signing, RFC 9421, webhooks, Postgres stores, async checkout and MCP
 pnpm start         # mock SAP OCC on :9002, gateway on :8080
 ```
 

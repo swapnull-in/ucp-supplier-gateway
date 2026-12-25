@@ -12,6 +12,7 @@ import { InMemoryQuoteBook, type QuoteBook } from "./ucp/quote-book.js";
 import { registerCartRoutes } from "./ucp/cart-routes.js";
 import { errorResponse } from "./ucp/catalog.js";
 import { type PlatformKeyResolver, createProfileKeyResolver, verifyHttpRequestSignature } from "./ucp/http-signatures.js";
+import type { WebhookSigner } from "./ucp/order-webhooks.js";
 import { businessProfile } from "./ucp/profile.js";
 import { type QuotePolicy, ThresholdQuotePolicy } from "./ucp/quote.js";
 import { servedQuoteSchema } from "./ucp/quote-schema.js";
@@ -48,6 +49,11 @@ export interface AppOptions {
   platformKeys?: PlatformKeyResolver;
   /** When true and `backend.placeOrder` exists, Complete returns `complete_in_progress` and finishes asynchronously. */
   asyncPlaceOrder?: boolean;
+  /** Optional signer for RFC 9421 outbound order event webhooks. */
+  webhookSigner?: WebhookSigner;
+  /** Test-only overrides for webhook delivery. */
+  webhookFetch?: typeof fetch;
+  allowInsecureWebhookHttp?: boolean;
   now?: () => Date;
   logger?: boolean;
 }
@@ -161,7 +167,11 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     orders: opts.orders ?? new InMemoryOrderStore(),
     storefrontOrigin: opts.storefrontOrigin,
     checkoutTtlMs: opts.checkoutTtlMs ?? DAY_MS,
+    businessProfileUrl: profileUrls[0]!,
     ...(opts.asyncPlaceOrder ? { asyncPlaceOrder: true } : {}),
+    ...(opts.webhookSigner ? { webhookSigner: opts.webhookSigner } : {}),
+    ...(opts.webhookFetch ? { webhookFetch: opts.webhookFetch } : {}),
+    ...(opts.allowInsecureWebhookHttp ? { allowInsecureWebhookHttp: true } : {}),
   });
 
   // UCP MCP binding over the same routes.
