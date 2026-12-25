@@ -287,7 +287,14 @@ export async function idempotent(
   if (typeof key !== "string" || key.length === 0 || key.length > 255) {
     return reply.code(400).send(errorResponse("invalid_request", "Idempotency-Key must be 1-255 characters"));
   }
-  const claim = await deps.idempotency.begin(scope, key, fingerprint(req.rawBody ?? ""));
+  let claim;
+  try {
+    claim = await deps.idempotency.begin(scope, key, fingerprint(req.rawBody ?? ""));
+  } catch (err) {
+    // UCP signatures.md ("Replay Protection"): fail closed with 503 if idempotency storage fails.
+    req.log.error({ err }, "idempotency store failed");
+    return reply.code(503).send(errorResponse("backend_unavailable", "Idempotency store unavailable; retry shortly"));
+  }
   if (claim.state === "conflict") {
     return reply.code(409).send(errorResponse("idempotency_conflict", "Idempotency-Key was already used with a different request body"));
   }

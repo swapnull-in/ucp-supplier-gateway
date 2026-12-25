@@ -35,6 +35,9 @@ export const MOCK_OCC_TOKENS: Record<string, string> = {
 
 export function buildMockOcc(): FastifyInstance {
   const app = Fastify({ logger: false });
+  const carts = new Map<string, { code: string; entries: { code: string; quantity: number }[]; costCenter?: string }>();
+  const ordersByKey = new Map<string, { code: string; status: string; costCenter?: string; poNumber?: string }>();
+  let seq = 1000;
 
   app.get<{ Params: { site: string }; Querystring: { query?: string; pageSize?: string } }>(
     "/occ/v2/:site/products/search",
@@ -58,6 +61,52 @@ export function buildMockOcc(): FastifyInstance {
     }
     return toOccProduct(item, contractFactor(req), true);
   });
+
+  app.post("/occ/v2/:site/users/current/carts", async () => {
+    const code = `occ-cart-${++seq}`;
+    carts.set(code, { code, entries: [] });
+    return { code, guid: code };
+  });
+
+  app.post<{ Params: { site: string; cartId: string }; Body: { product?: { code?: string }; quantity?: number } }>(
+    "/occ/v2/:site/users/current/carts/:cartId/entries",
+    async (req, reply) => {
+      const cart = carts.get(req.params.cartId);
+      if (!cart) return reply.code(404).send({ errors: [{ type: "CartError", message: "Cart not found" }] });
+      const code = req.body?.product?.code ?? "";
+      const quantity = req.body?.quantity ?? 0;
+      cart.entries.push({ code, quantity });
+      return { entry: { product: { code }, quantity } };
+    },
+  );
+
+  app.put<{ Params: { site: string; cartId: string }; Querystring: { costCenterId?: string } }>(
+    "/occ/v2/:site/users/current/carts/:cartId/costcenter",
+    async (req, reply) => {
+      const cart = carts.get(req.params.cartId);
+      if (!cart) return reply.code(404).send({ errors: [{ type: "CartError", message: "Cart not found" }] });
+      if (req.query.costCenterId) cart.costCenter = req.query.costCenterId;
+      return { code: cart.code, costCenter: cart.costCenter };
+    },
+  );
+
+  app.post<{ Params: { site: string }; Querystring: { cartId?: string; poNumber?: string } }>(
+    "/occ/v2/:site/users/current/orders",
+    async (req, reply) => {
+      const idemKey = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"] : undefined;
+      if (idemKey && ordersByKey.has(idemKey)) return ordersByKey.get(idemKey)!;
+      const cart = req.query.cartId ? carts.get(req.query.cartId) : undefined;
+      if (!cart) return reply.code(404).send({ errors: [{ type: "CartError", message: "Cart not found" }] });
+      const order = {
+        code: `OCC-ORD-${++seq}`,
+        status: "CREATED",
+        ...(cart.costCenter ? { costCenter: cart.costCenter } : {}),
+        ...(req.query.poNumber ? { poNumber: req.query.poNumber } : {}),
+      };
+      if (idemKey) ordersByKey.set(idemKey, order);
+      return order;
+    },
+  );
 
   return app;
 }

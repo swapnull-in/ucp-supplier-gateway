@@ -1,5 +1,5 @@
 import { toMinorUnits } from "../../money.js";
-import type { BuyerAccount, CatalogProduct, CommerceBackend, PriceTier, SearchQuery, StockStatus } from "../types.js";
+import type { BuyerAccount, CatalogProduct, CommerceBackend, PlaceOrderRequest, PlaceOrderResult, PriceTier, SearchQuery, StockStatus } from "../types.js";
 import type { OccProduct, OccProductSearchPage } from "./types.js";
 
 export interface OccBackendOptions {
@@ -57,12 +57,72 @@ export class OccBackend implements CommerceBackend {
     return results.filter((p): p is OccProduct => p?.price !== undefined).map(toCatalogProduct);
   }
 
+  /**
+   * Places a B2B order via OCC v2: create cart -> add entries -> attach optional cost center ->
+   * POST /users/current/orders. Sends `Idempotency-Key` so retries never duplicate orders.
+   */
+  async placeOrder(req: PlaceOrderRequest): Promise<PlaceOrderResult> {
+    const cart = await this.#request<{ code?: string; guid?: string }>(
+      "POST",
+      "users/current/carts",
+      {},
+      undefined,
+      req.account,
+      { "idempotency-key": `${req.idempotencyKey}:cart` },
+    );
+    const cartId = cart?.code ?? cart?.guid;
+    if (!cartId) throw new OccBackendError("OCC cart creation returned no cart code");
+
+    for (const line of req.lines) {
+      await this.#request(
+        "POST",
+        `users/current/carts/${encodeURIComponent(cartId)}/entries`,
+        {},
+        { product: { code: line.itemId }, quantity: line.quantity },
+        req.account,
+      );
+    }
+    if (req.costCenter) {
+      await this.#request(
+        "PUT",
+        `users/current/carts/${encodeURIComponent(cartId)}/costcenter`,
+        { costCenterId: req.costCenter },
+        undefined,
+        req.account,
+      );
+    }
+    const orderParams: Record<string, string> = { cartId };
+    if (req.purchaseOrderNumber) orderParams.poNumber = req.purchaseOrderNumber;
+    const order = await this.#request<{ code?: string; status?: string }>(
+      "POST",
+      "users/current/orders",
+      orderParams,
+      req.quote ? { quote: req.quote } : undefined,
+      req.account,
+      { "idempotency-key": req.idempotencyKey },
+    );
+    if (!order?.code) throw new OccBackendError("OCC placeOrder returned no order code");
+    return { orderRef: order.code, ...(order.status ? { status: order.status } : {}) };
+  }
+
   /** GET against the OCC site; resolves undefined on 404, throws on other failures. */
   async #get<T>(path: string, params: Record<string, string>, account?: BuyerAccount): Promise<T | undefined> {
+    return this.#request<T>("GET", path, params, undefined, account);
+  }
+
+  async #request<T>(
+    method: "GET" | "POST" | "PUT",
+    path: string,
+    params: Record<string, string>,
+    body?: unknown,
+    account?: BuyerAccount,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<T | undefined> {
     const url = new URL(`${this.#opts.baseUrl}/occ/v2/${encodeURIComponent(this.#opts.siteId)}/${path}`);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
 
-    const headers: Record<string, string> = { accept: "application/json" };
+    const headers: Record<string, string> = { accept: "application/json", ...extraHeaders };
+    if (body !== undefined) headers["content-type"] = "application/json";
     if (account && this.#opts.tokenFor) {
       const token = await this.#opts.tokenFor(account);
       if (token) headers.authorization = `Bearer ${token}`;
@@ -70,12 +130,18 @@ export class OccBackend implements CommerceBackend {
 
     let res: Response;
     try {
-      res = await this.#opts.fetch(url, { headers, signal: AbortSignal.timeout(this.#opts.timeoutMs) });
+      res = await this.#opts.fetch(url, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(this.#opts.timeoutMs),
+      });
     } catch (err) {
       throw new OccBackendError(`OCC request failed: ${(err as Error).message}`);
     }
-    if (res.status === 404) return undefined;
-    if (!res.ok) throw new OccBackendError(`OCC ${path} returned ${res.status}`, res.status);
+    if (method === "GET" && res.status === 404) return undefined;
+    if (!res.ok) throw new OccBackendError(`OCC ${method} ${path} returned ${res.status}`, res.status);
+    if (res.status === 204) return undefined;
     return (await res.json()) as T;
   }
 }

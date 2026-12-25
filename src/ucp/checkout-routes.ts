@@ -21,6 +21,8 @@ export interface CheckoutDeps extends CartDeps {
   orders: OrderStore;
   storefrontOrigin: string;
   checkoutTtlMs: number;
+  /** When true and `backend.placeOrder` exists, Complete returns `complete_in_progress` and finishes asynchronously. */
+  asyncPlaceOrder?: boolean;
 }
 
 interface CheckoutBody {
@@ -48,6 +50,11 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
     await deps.checkouts.save(checkout);
     await syncCart(checkout);
     const messages = [...step.messages];
+    if (checkout.lastCompletionError) {
+      messages.push({ type: "error", code: "backend_unavailable", severity: "recoverable", content: checkout.lastCompletionError });
+      delete checkout.lastCompletionError;
+      await deps.checkouts.save(checkout);
+    }
     return { priced, result, messages, body: toUcpCheckout(checkout, priced, result, messages, rendering) };
   }
 
@@ -103,6 +110,10 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
     const checkout = await ownCheckout(req.params.id, caller.owner);
     if (!checkout) return reply.code(404).send(errorResponse("not_found", "Checkout not found"));
     if (checkout.final) return checkout.final;
+    if (checkout.state === "complete_in_progress") {
+      const current = await render(checkout, caller);
+      return toUcpCheckout(checkout, current.priced, { ...current.result, status: "complete_in_progress", messages: [] }, [], rendering);
+    }
     return (await render(checkout, caller)).body;
   });
 
@@ -120,6 +131,7 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
       const checkout = await ownCheckout(req.params.id, caller.owner);
       if (!checkout) return { statusCode: 404, body: errorResponse("not_found", "Checkout not found") };
       if (checkout.final) return { statusCode: 409, body: errorResponse("invalid_state", `Checkout is ${checkout.state} and can't be changed`) };
+      if (checkout.state === "complete_in_progress") return { statusCode: 409, body: errorResponse("invalid_state", "Checkout completion is in progress and can't be changed") };
       // Update is a full replacement of the line items (checkout/index.md, Update Checkout).
       checkout.lines = input.lines;
       return { statusCode: 200, body: (await render(checkout, caller, input.quote, selection)).body };
@@ -140,6 +152,10 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
       if (!checkout) return { statusCode: 404, body: errorResponse("not_found", "Checkout not found") };
       if (checkout.state === "completed") return { statusCode: 200, body: checkout.final! };
       if (checkout.state === "canceled") return { statusCode: 409, body: errorResponse("invalid_state", "Checkout is canceled") };
+      if (checkout.state === "complete_in_progress") {
+        const current = await render(checkout, caller);
+        return { statusCode: 200, body: toUcpCheckout(checkout, current.priced, { ...current.result, status: "complete_in_progress", messages: [] }, [], rendering) };
+      }
 
       // Reprice first. If that changed what the Buyer pays, return the new state instead of
       // completing, so the order is placed only at a total the Buyer has seen.
@@ -161,25 +177,61 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
       const now = deps.now();
       const offer = TERM_OFFERS.find((t) => t.id === checkout.selectedTermId)!;
       const q = checkout.quote;
-      const order = await deps.orders.create({
-        owner: checkout.owner,
-        checkoutId: checkout.id,
-        currency: current.priced.currency,
-        lines: current.priced.lines,
-        totals: current.result.totals,
-        // Completing while quoted or pending closes the cycle; only an accepted quotation reaches the Order (#929 §8).
-        ...(q.status === "accepted" && q.id && q.subtotal !== undefined ? { quote: { id: q.id, subtotal: q.subtotal } } : {}),
-        acceptedTerm: paymentTerm(offer, current.result.base, now),
-        createdAt: now,
-      });
-      checkout.state = "completed";
-      checkout.orderId = order.id;
-      const done = { ...current.result, status: "completed" as const, messages: [] };
-      checkout.final = toUcpCheckout(checkout, current.priced, done, [], rendering);
-      await deps.checkouts.save(checkout);
-      // The Cart has served its purpose (cart/index.md, Cart lifecycle after conversion).
-      if (checkout.cartId) await deps.carts.delete(checkout.cartId);
-      return { statusCode: 200, body: checkout.final };
+      const acceptedQuote = q.status === "accepted" && q.id && q.subtotal !== undefined ? { id: q.id, subtotal: q.subtotal } : undefined;
+
+      const finalizeOrder = async (backendOrderRef?: string) => {
+        const order = await deps.orders.create({
+          owner: checkout.owner,
+          checkoutId: checkout.id,
+          currency: current.priced.currency,
+          lines: current.priced.lines,
+          totals: current.result.totals,
+          // Completing while quoted or pending closes the cycle; only an accepted quotation reaches the Order (#929 §8).
+          ...(acceptedQuote ? { quote: acceptedQuote } : {}),
+          acceptedTerm: paymentTerm(offer, current.result.base, now),
+          ...(backendOrderRef ? { backendOrderRef } : {}),
+          createdAt: now,
+        });
+        checkout.state = "completed";
+        checkout.orderId = order.id;
+        const done = { ...current.result, status: "completed" as const, messages: [] };
+        checkout.final = toUcpCheckout(checkout, current.priced, done, [], rendering);
+        await deps.checkouts.save(checkout);
+        // The Cart has served its purpose (cart/index.md, Cart lifecycle after conversion).
+        if (checkout.cartId) await deps.carts.delete(checkout.cartId);
+        return checkout.final;
+      };
+
+      const placeInBackend = () =>
+        deps.backend.placeOrder!({
+          idempotencyKey: checkout.id,
+          account: caller.account!,
+          currency: current.priced.currency,
+          lines: current.priced.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })),
+          ...(acceptedQuote ? { quote: acceptedQuote } : {}),
+        });
+
+      // Async completion (UCP "Accepted completion"): absorbs slow ERP order placement without blocking the agent.
+      if (deps.asyncPlaceOrder && deps.backend.placeOrder && caller.account) {
+        checkout.state = "complete_in_progress";
+        await deps.checkouts.save(checkout);
+        const inProgress = toUcpCheckout(checkout, current.priced, { ...current.result, status: "complete_in_progress", messages: [] }, [], rendering);
+        // Ensure `order` is never present while complete_in_progress.
+        delete inProgress.order;
+        setImmediate(() => {
+          void placeInBackend()
+            .then((res) => finalizeOrder(res.orderRef))
+            .catch(async (err) => {
+              checkout.state = "open";
+              checkout.lastCompletionError = `Order placement failed: ${(err as Error).message}; retry Complete.`;
+              await deps.checkouts.save(checkout);
+            });
+        });
+        return { statusCode: 200, body: inProgress };
+      }
+
+      const placed = deps.backend.placeOrder && caller.account ? await placeInBackend() : undefined;
+      return { statusCode: 200, body: await finalizeOrder(placed?.orderRef) };
     });
   });
 

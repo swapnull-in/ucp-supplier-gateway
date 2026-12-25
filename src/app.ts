@@ -46,6 +46,8 @@ export interface AppOptions {
   requireSignatures?: boolean;
   /** Resolves a Platform's public JWKs (`keys[]`) for RFC 9421 verification (defaults to fetching `UCP-Agent` profile). */
   platformKeys?: PlatformKeyResolver;
+  /** When true and `backend.placeOrder` exists, Complete returns `complete_in_progress` and finishes asynchronously. */
+  asyncPlaceOrder?: boolean;
   now?: () => Date;
   logger?: boolean;
 }
@@ -159,6 +161,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     orders: opts.orders ?? new InMemoryOrderStore(),
     storefrontOrigin: opts.storefrontOrigin,
     checkoutTtlMs: opts.checkoutTtlMs ?? DAY_MS,
+    ...(opts.asyncPlaceOrder ? { asyncPlaceOrder: true } : {}),
   });
 
   // UCP MCP binding over the same routes.

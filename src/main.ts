@@ -47,6 +47,7 @@ const app = buildApp({
   quoteSigner,
   ...(profileUrls && profileUrls.length > 0 ? { profileUrls } : {}),
   ...(process.env.REQUIRE_SIGNATURES === "1" || process.env.REQUIRE_SIGNATURES === "true" ? { requireSignatures: true } : {}),
+  ...(process.env.ASYNC_PLACE_ORDER === "1" || process.env.ASYNC_PLACE_ORDER === "true" ? { asyncPlaceOrder: true } : {}),
   // Lets the demo answer pending quote proposals: POST /admin/carts/:id/quote
   ...(process.env.ADMIN_TOKEN ? { adminToken: process.env.ADMIN_TOKEN } : {}),
   logger: true,

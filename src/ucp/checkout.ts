@@ -8,7 +8,7 @@ import { UCP_VERSION } from "./schemas.js";
 
 export const TERMS_CAPABILITY = "dev.ucp.common.payment.terms";
 
-export type CheckoutState = "open" | "completed" | "canceled";
+export type CheckoutState = "open" | "complete_in_progress" | "completed" | "canceled";
 
 export interface Checkout {
   id: string;
@@ -23,6 +23,8 @@ export interface Checkout {
   selectedTermId: string;
   /** Total under the selected term in the last response, to report `payment_term_changed`. */
   reportedTermTotal?: number;
+  /** Optional backend error from a failed async completion attempt, reported once as recoverable. */
+  lastCompletionError?: string;
   orderId?: string;
   /** The response at completion or cancellation: a finished Checkout is immutable. */
   final?: Record<string, unknown>;
@@ -71,6 +73,8 @@ export interface Order {
   /** The accepted quotation, if one was accepted when the Order was placed (#929 §9). */
   quote?: { id: string; subtotal: number };
   acceptedTerm: PaymentTerm;
+  /** Backend ERP/OCC order code returned by `placeOrder`, when configured. */
+  backendOrderRef?: string;
   createdAt: Date;
 }
 
@@ -148,7 +152,7 @@ export function paymentTerm(offer: TermOffer, base: number, placedAt?: Date): Pa
   return { id: offer.id, title: offer.title, description: { plain: offer.description }, schedules: [schedule] };
 }
 
-export type CheckoutStatus = "incomplete" | "requires_escalation" | "ready_for_complete" | "completed" | "canceled";
+export type CheckoutStatus = "incomplete" | "requires_escalation" | "ready_for_complete" | "complete_in_progress" | "completed" | "canceled";
 
 export interface PricedCheckout {
   status: CheckoutStatus;
@@ -202,6 +206,7 @@ export function priceCheckout(checkout: Checkout, priced: PricedLines, selection
 }
 
 function statusOf(checkout: Checkout, priced: PricedLines): CheckoutStatus {
+  if (checkout.state === "complete_in_progress") return "complete_in_progress";
   if (checkout.state === "completed") return "completed";
   if (checkout.state === "canceled") return "canceled";
   // Without an account there is nothing to pay with: no handlers are offered.

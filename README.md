@@ -47,6 +47,8 @@ Protocol behaviour that's implemented and tested:
 - **Money** is always integer minor units; decimal backend prices convert without float maths.
 - **Quote signing (`quote.signature`):** JWS JSON General Serialization over RFC 8785 canonical JSON, keys published in `/.well-known/ucp` `keys[]`, selected by (`kid`, `alg`), binding `profile_urls` (configured via `QUOTE_SIGNING_JWK`, `QUOTE_SIGNING_ALG`, and `PROFILE_URLS`).
 - **RFC 9421 request signature verification:** verifies `Signature-Input`, `Signature`, and RFC 9530 `Content-Digest` (`ES256`, `ES384`, `EdDSA`, plus WBA `signature-agent;key="<label>"`) whenever signature headers are present, and rejects unsigned requests with `401` when `REQUIRE_SIGNATURES=1`.
+- **Postgres-ready stores (`src/store/`):** `PostgresCartStore`, `PostgresCheckoutStore`, `PostgresOrderStore`, `PostgresQuoteBook`, and `PostgresIdempotencyStore` with `src/store/schema.sql` (including fail-closed `503` when the idempotency store fails).
+- **OCC order placement & async completion:** `OccBackend.placeOrder()` calls OCC v2 carts/entries/costcenter/orders with idempotency keys; set `ASYNC_PLACE_ORDER=1` to return `complete_in_progress` (without `order`) while backend placement finishes.
 
 ## Quick start
 
@@ -54,7 +56,7 @@ Requires Node.js 22+ and pnpm.
 
 ```bash
 pnpm install
-pnpm test          # 139 tests, including schema conformance, quote signing, RFC 9421 and a real MCP client
+pnpm test          # 145 tests, including schema conformance, quote signing, RFC 9421, Postgres stores, async checkout and MCP
 pnpm start         # mock SAP OCC on :9002, gateway on :8080
 ```
 
