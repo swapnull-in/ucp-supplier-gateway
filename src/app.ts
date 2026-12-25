@@ -12,6 +12,7 @@ import { InMemoryQuoteBook, type QuoteBook } from "./ucp/quote-book.js";
 import { registerCartRoutes } from "./ucp/cart-routes.js";
 import { errorResponse } from "./ucp/catalog.js";
 import { type PlatformKeyResolver, createProfileKeyResolver, verifyHttpRequestSignature } from "./ucp/http-signatures.js";
+import { CompositeAccountResolver, type OAuthIdentityServer, registerOAuthRoutes } from "./ucp/oauth.js";
 import type { WebhookSigner } from "./ucp/order-webhooks.js";
 import { businessProfile } from "./ucp/profile.js";
 import { type QuotePolicy, ThresholdQuotePolicy } from "./ucp/quote.js";
@@ -51,6 +52,8 @@ export interface AppOptions {
   asyncPlaceOrder?: boolean;
   /** Optional signer for RFC 9421 outbound order event webhooks. */
   webhookSigner?: WebhookSigner;
+  /** Optional OAuth 2.0 identity linking server (RFC 8414 + PKCE S256). */
+  oauthServer?: OAuthIdentityServer;
   /** Test-only overrides for webhook delivery. */
   webhookFetch?: typeof fetch;
   allowInsecureWebhookHttp?: boolean;
@@ -123,6 +126,9 @@ export function buildApp(opts: AppOptions): FastifyInstance {
 
   const profileUrls = normalizeProfileUrls(opts.profileUrls ?? [`${opts.publicOrigin}/.well-known/ucp`]);
 
+  const accounts = opts.oauthServer ? new CompositeAccountResolver([opts.oauthServer, opts.accounts]) : opts.accounts;
+  if (opts.oauthServer) registerOAuthRoutes(app, opts.oauthServer);
+
   app.get("/.well-known/ucp", async (_req, reply) => {
     reply.header("cache-control", "public, max-age=300");
     return businessProfile({
@@ -131,6 +137,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       quoteCapability,
       quoteSchemaUrl,
       ...(opts.quoteSigner ? { keys: opts.quoteSigner.publicJwks, quoteSigningKids: opts.quoteSigner.kids } : {}),
+      ...(opts.oauthServer ? { identityLinking: true } : {}),
     });
   });
 
@@ -141,13 +148,13 @@ export function buildApp(opts: AppOptions): FastifyInstance {
 
   registerCatalogRoutes(app, SHOPPING_BASE, {
     backend: opts.backend,
-    accounts: opts.accounts,
+    accounts,
     storefrontOrigin: opts.storefrontOrigin,
   });
 
   const cartDeps: Parameters<typeof registerCartRoutes>[2] = {
     backend: opts.backend,
-    accounts: opts.accounts,
+    accounts,
     carts: opts.carts ?? new InMemoryCartStore(),
     idempotency: opts.idempotency ?? new InMemoryIdempotencyStore(),
     quotePolicy: opts.quotePolicy ?? new ThresholdQuotePolicy(),

@@ -14,13 +14,15 @@ export interface ProfileOptions {
   keys?: readonly PublicJwk[];
   /** Distinct `kid`s of keys used to sign quotations (per #929 Dec 2026 consensus). */
   quoteSigningKids?: readonly string[];
+  /** When OAuth identity linking is enabled, advertise `dev.ucp.common.identity_linking`. */
+  identityLinking?: boolean;
 }
 
 const SPEC = `https://ucp.dev/${UCP_VERSION}/specification`;
 const SCHEMAS = `https://ucp.dev/${UCP_VERSION}/schemas`;
 
 /** The business profile served at /.well-known/ucp. */
-export function businessProfile({ publicOrigin, shoppingBase, quoteCapability, quoteSchemaUrl, keys, quoteSigningKids }: ProfileOptions) {
+export function businessProfile({ publicOrigin, shoppingBase, quoteCapability, quoteSchemaUrl, keys, quoteSigningKids, identityLinking }: ProfileOptions) {
   const quoteEntry: Record<string, unknown> = {
     version: UCP_VERSION,
     spec: "https://github.com/Universal-Commerce-Protocol/ucp/issues/929",
@@ -77,6 +79,17 @@ export function businessProfile({ publicOrigin, shoppingBase, quoteCapability, q
           },
         ],
         [quoteCapability]: [quoteEntry],
+        ...(identityLinking
+          ? {
+              "dev.ucp.common.identity_linking": [
+                {
+                  version: UCP_VERSION,
+                  spec: `${SPEC}/common/identity-linking`,
+                  schema: `${SCHEMAS}/common/identity_linking.json`,
+                },
+              ],
+            }
+          : {}),
       },
       // Account buyers pay on invoice under payment terms, so no payment handlers are offered.
       payment_handlers: {},
