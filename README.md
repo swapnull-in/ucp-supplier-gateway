@@ -50,7 +50,11 @@ Protocol behaviour that's implemented and tested:
 - **Postgres-ready stores (`src/store/`):** `PostgresCartStore`, `PostgresCheckoutStore`, `PostgresOrderStore`, `PostgresQuoteBook`, and `PostgresIdempotencyStore` with `src/store/schema.sql` (including fail-closed `503` when the idempotency store fails).
 - **OCC order placement & async completion:** `OccBackend.placeOrder()` calls OCC v2 carts/entries/costcenter/orders with idempotency keys; set `ASYNC_PLACE_ORDER=1` to return `complete_in_progress` (without `order`) while backend placement finishes.
 - **Signed outbound order webhooks (`src/ucp/order-webhooks.ts`):** `POST /admin/orders/:id/events` appends fulfillment events, updates line `fulfilled` / `status`, and pushes full-snapshot RFC 9421-signed webhooks with `Webhook-Id`, `Webhook-Timestamp`, and retry backoff.
-- **OAuth 2.0 identity linking (`src/ucp/oauth.ts`):** RFC 8414 metadata at `/.well-known/oauth-authorization-server`, mandatory PKCE S256 authorization code flow, refresh token rotation, and RFC 7009 revocation (enabled via `OAUTH_CLIENTS_JSON`).
+- **OAuth 2.0 identity linking (`src/ucp/oauth.ts`):** RFC 8414 metadata at `/.well-known/oauth-authorization-server`, mandatory PKCE S256 authorization code flow, refresh token rotation, and RFC 7009 revocation (enabled via `OAUTH_CLIENTS_JSON`, durable via `PostgresOAuthStore`).
+- **Supplier policy & controls (`src/ucp/policy.ts`):** per-caller rate limits (`429`), quote-only mode (`403`), SKU allow/deny list, spend cap, and structured audit callback.
+- **Deterministic B2B shipping & tax (`src/ucp/shipping.ts`):** optional `fulfillment` (with free-shipping threshold) and `tax` totals on Checkout.
+- **Second backend adapter (`src/backend/json-catalog/adapter.ts`):** ERP JSON catalog export with account price overrides and idempotent `placeOrder` (`JSON_CATALOG_PATH`).
+- **Self-hosting:** `Dockerfile`, `docker-compose.yml` (Postgres 17 + gateway), and `.env.example`.
 
 ## Quick start
 
@@ -58,7 +62,7 @@ Requires Node.js 22+ and pnpm.
 
 ```bash
 pnpm install
-pnpm test          # 150 tests, including schema conformance, quote signing, RFC 9421, OAuth, webhooks, Postgres, async checkout and MCP
+pnpm test          # 156 tests, including schema conformance, quote signing, RFC 9421, OAuth, webhooks, policy, shipping/tax, JSON catalog, Postgres, async checkout and MCP
 pnpm start         # mock SAP OCC on :9002, gateway on :8080
 ```
 
@@ -163,7 +167,7 @@ npx ucp-quote-conformance --origin https://business.example --token <buyer acces
 or in CI, as a GitHub Action:
 
 ```yaml
-- uses: swapnull-in/ucp-supplier-gateway@v0.4.0
+- uses: swapnull-in/ucp-supplier-gateway@v0.5.0
   with:
     origin: https://business.example
     token: ${{ secrets.UCP_TEST_BUYER_TOKEN }}

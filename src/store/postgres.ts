@@ -356,7 +356,88 @@ export class PostgresIdempotencyStore implements IdempotencyStore {
   }
 }
 
-/** Creates all five durable stores backed by one `SqlClient` (e.g. a `pg.Pool`). */
+export interface PersistedOAuthCode {
+  code: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  account: { id: string; name: string };
+  scopes: string[];
+  expiresAt: number;
+}
+
+export interface PersistedOAuthToken {
+  token: string;
+  kind: "access" | "refresh";
+  clientId: string;
+  account: { id: string; name: string };
+  scopes: string[];
+  pairToken?: string;
+  expiresAt: number;
+}
+
+/** Durable store for OAuth 2.0 authorization codes and access/refresh tokens. */
+export interface OAuthStore {
+  putCode(rec: PersistedOAuthCode): Promise<void>;
+  consumeCode(code: string): Promise<PersistedOAuthCode | undefined>;
+  putToken(rec: PersistedOAuthToken): Promise<void>;
+  getToken(token: string, kind: "access" | "refresh"): Promise<PersistedOAuthToken | undefined>;
+  deleteToken(token: string): Promise<void>;
+}
+
+export class PostgresOAuthStore implements OAuthStore {
+  constructor(private readonly db: SqlClient) {}
+
+  async putCode(rec: PersistedOAuthCode): Promise<void> {
+    await this.db.query(
+      `INSERT INTO oauth_codes (code, client_id, redirect_uri, code_challenge, account, scopes, expires_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)`,
+      [rec.code, rec.clientId, rec.redirectUri, rec.codeChallenge, JSON.stringify(rec.account), JSON.stringify(rec.scopes), new Date(rec.expiresAt).toISOString()],
+    );
+  }
+
+  async consumeCode(code: string): Promise<PersistedOAuthCode | undefined> {
+    const { rows } = await this.db.query<{
+      code: string; client_id: string; redirect_uri: string; code_challenge: string;
+      account: { id: string; name: string }; scopes: string[]; expires_at: Date | string;
+    }>(`DELETE FROM oauth_codes WHERE code = $1 RETURNING *`, [code]);
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      code: r.code, clientId: r.client_id, redirectUri: r.redirect_uri,
+      codeChallenge: r.code_challenge, account: r.account, scopes: r.scopes,
+      expiresAt: toDate(r.expires_at).getTime(),
+    };
+  }
+
+  async putToken(rec: PersistedOAuthToken): Promise<void> {
+    await this.db.query(
+      `INSERT INTO oauth_tokens (token, kind, client_id, account, scopes, pair_token, expires_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7)`,
+      [rec.token, rec.kind, rec.clientId, JSON.stringify(rec.account), JSON.stringify(rec.scopes), rec.pairToken ?? null, new Date(rec.expiresAt).toISOString()],
+    );
+  }
+
+  async getToken(token: string, kind: "access" | "refresh"): Promise<PersistedOAuthToken | undefined> {
+    const { rows } = await this.db.query<{
+      token: string; kind: "access" | "refresh"; client_id: string;
+      account: { id: string; name: string }; scopes: string[]; pair_token: string | null; expires_at: Date | string;
+    }>(`SELECT * FROM oauth_tokens WHERE token = $1 AND kind = $2`, [token, kind]);
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      token: r.token, kind: r.kind, clientId: r.client_id, account: r.account, scopes: r.scopes,
+      ...(r.pair_token !== null ? { pairToken: r.pair_token } : {}),
+      expiresAt: toDate(r.expires_at).getTime(),
+    };
+  }
+
+  async deleteToken(token: string): Promise<void> {
+    await this.db.query(`DELETE FROM oauth_tokens WHERE token = $1`, [token]);
+  }
+}
+
+/** Creates all durable stores backed by one `SqlClient` (e.g. a `pg.Pool`). */
 export function createPostgresStores(client: SqlClient, now: () => number = Date.now) {
   return {
     carts: new PostgresCartStore(client),
@@ -364,5 +445,6 @@ export function createPostgresStores(client: SqlClient, now: () => number = Date
     orders: new PostgresOrderStore(client),
     quoteBook: new PostgresQuoteBook(client),
     idempotency: new PostgresIdempotencyStore(client, now),
+    oauth: new PostgresOAuthStore(client),
   };
 }

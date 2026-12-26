@@ -1,5 +1,5 @@
-import { generateKeyPairSync, type KeyObject, randomUUID } from "node:crypto";
-import { type HttpSigAlg, signHttpRequest } from "./http-signatures.js";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject, randomUUID } from "node:crypto";
+import { type HttpSigAlg, jwkHttpSigAlg, signHttpRequest } from "./http-signatures.js";
 import { type PublicJwk, jwkThumbprint } from "./quote-signing.js";
 
 // Outbound UCP Order Event Webhooks (shopping/order/index.md, "Events"):
@@ -21,6 +21,17 @@ export function generateWebhookSigner(alg: HttpSigAlg = "ES256", kidOverride?: s
       : generateKeyPairSync("ec", { namedCurve: alg === "ES384" ? "P-384" : "P-256" });
   const exported = publicKey.export({ format: "jwk" }) as PublicJwk;
   const kid = kidOverride ?? jwkThumbprint(exported);
+  const publicJwk: PublicJwk = { ...exported, kid, alg, use: "sig" };
+  return { keyid: kid, alg, privateKey, publicJwk };
+}
+
+/** Loads a persistent webhook signing key from a private JWK (e.g. `WEBHOOK_SIGNING_JWK`). */
+export function webhookSignerFromPrivateJwk(privateJwk: Record<string, unknown>, kidOverride?: string): WebhookSigner {
+  const privateKey = createPrivateKey({ key: privateJwk as JsonWebKey, format: "jwk" });
+  const exported = createPublicKey(privateKey).export({ format: "jwk" }) as PublicJwk;
+  const alg = jwkHttpSigAlg(exported);
+  if (!alg) throw new Error(`Unsupported webhook signing key type/curve: ${exported.kty}/${exported.crv}`);
+  const kid = kidOverride ?? (typeof privateJwk.kid === "string" ? privateJwk.kid : jwkThumbprint(exported));
   const publicJwk: PublicJwk = { ...exported, kid, alg, use: "sig" };
   return { keyid: kid, alg, privateKey, publicJwk };
 }

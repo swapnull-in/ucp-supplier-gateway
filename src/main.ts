@@ -1,11 +1,15 @@
 import { buildApp } from "./app.js";
+import { JsonCatalogBackend } from "./backend/json-catalog/adapter.js";
 import { OccBackend } from "./backend/occ/client.js";
 import { buildMockOcc } from "./backend/occ/mock-server.js";
+import type { CommerceBackend } from "./backend/types.js";
 import { type SqlClient, createPostgresStores, migratePostgres } from "./store/postgres.js";
 import { SCOPE_CART_MANAGE, SCOPE_CATALOG_LOOKUP, SCOPE_CATALOG_SEARCH, SCOPE_CHECKOUT_MANAGE, SCOPE_ORDER_READ, StaticAccountResolver } from "./ucp/accounts.js";
 import { type OAuthClient, OAuthIdentityServer } from "./ucp/oauth.js";
-import { generateWebhookSigner } from "./ucp/order-webhooks.js";
+import { generateWebhookSigner, webhookSignerFromPrivateJwk } from "./ucp/order-webhooks.js";
+import { AgentPolicy } from "./ucp/policy.js";
 import { type SupportedQuoteAlg, generateQuoteSigner, quoteSignerFromPrivateJwk } from "./ucp/quote-signing.js";
+import { type CheckoutChargesConfig, DEFAULT_B2B_SHIPPING } from "./ucp/shipping.js";
 
 // Local demo: a mock SAP OCC storefront plus the gateway in front of it.
 const OCC_PORT = Number(process.env.MOCK_OCC_PORT ?? 9002);
@@ -13,7 +17,7 @@ const PORT = Number(process.env.PORT ?? 8080);
 const OCC_BASE_URL = process.env.OCC_BASE_URL ?? `http://127.0.0.1:${OCC_PORT}`;
 const PUBLIC_ORIGIN = process.env.PUBLIC_ORIGIN ?? `http://localhost:${PORT}`;
 
-if (!process.env.OCC_BASE_URL) {
+if (!process.env.OCC_BASE_URL && !process.env.JSON_CATALOG_PATH) {
   await buildMockOcc().listen({ port: OCC_PORT, host: "127.0.0.1" });
 }
 
@@ -33,11 +37,22 @@ const accounts = new StaticAccountResolver({
 });
 const occTokens: Record<string, string> = { acme_industrial: "occ-token-acme", northwind_mro: "occ-token-northwind" };
 
+const backend: CommerceBackend = process.env.JSON_CATALOG_PATH
+  ? JsonCatalogBackend.fromFile(process.env.JSON_CATALOG_PATH)
+  : new OccBackend({
+      baseUrl: OCC_BASE_URL,
+      siteId: process.env.OCC_SITE_ID ?? "powertools",
+      tokenFor: async (account) => occTokens[account.id],
+    });
+
 const quoteAlg: SupportedQuoteAlg = process.env.QUOTE_SIGNING_ALG === "ES256" ? "ES256" : "EdDSA";
 // Persistent private JWK in production via QUOTE_SIGNING_JWK; ephemeral demo key otherwise.
 const quoteSigner = process.env.QUOTE_SIGNING_JWK
   ? quoteSignerFromPrivateJwk(JSON.parse(process.env.QUOTE_SIGNING_JWK) as Record<string, unknown>)
   : generateQuoteSigner(quoteAlg);
+const webhookSigner = process.env.WEBHOOK_SIGNING_JWK
+  ? webhookSignerFromPrivateJwk(JSON.parse(process.env.WEBHOOK_SIGNING_JWK) as Record<string, unknown>)
+  : generateWebhookSigner(process.env.WEBHOOK_SIGNING_ALG === "EdDSA" ? "EdDSA" : "ES256");
 const profileUrls = process.env.PROFILE_URLS
   ? process.env.PROFILE_URLS.split(",").map((s) => s.trim()).filter(Boolean)
   : undefined;
@@ -59,24 +74,46 @@ const oauthServer = process.env.OAUTH_CLIENTS_JSON
       issuer: PUBLIC_ORIGIN,
       clients: JSON.parse(process.env.OAUTH_CLIENTS_JSON) as OAuthClient[],
       accounts: demoAccounts,
+      ...(pgStores ? { store: pgStores.oauth } : {}),
       ...(process.env.ADMIN_TOKEN ? { adminToken: process.env.ADMIN_TOKEN } : {}),
     })
   : undefined;
 
+// Optional supplier-controlled agent policy.
+const hasPolicy = Boolean(
+  process.env.RATE_LIMIT_PER_MIN || process.env.QUOTE_ONLY === "1" || process.env.QUOTE_ONLY === "true" || process.env.MAX_ORDER_TOTAL || process.env.DENIED_SKUS,
+);
+const agentPolicy = hasPolicy
+  ? new AgentPolicy({
+      ...(process.env.RATE_LIMIT_PER_MIN ? { maxRequestsPerMinute: Number(process.env.RATE_LIMIT_PER_MIN) } : {}),
+      ...(process.env.QUOTE_ONLY === "1" || process.env.QUOTE_ONLY === "true" ? { quoteOnly: true } : {}),
+      ...(process.env.MAX_ORDER_TOTAL ? { maxOrderTotal: Number(process.env.MAX_ORDER_TOTAL) } : {}),
+      ...(process.env.DENIED_SKUS ? { deniedSkus: process.env.DENIED_SKUS.split(",").map((s) => s.trim()).filter(Boolean) } : {}),
+    })
+  : undefined;
+
+const hasCharges = Boolean(process.env.TAX_RATE_BPS || process.env.SHIPPING_ENABLED === "1" || process.env.SHIPPING_ENABLED === "true");
+const checkoutCharges: CheckoutChargesConfig | undefined = hasCharges
+  ? {
+      ...(process.env.SHIPPING_ENABLED === "1" || process.env.SHIPPING_ENABLED === "true" ? { shippingOptions: DEFAULT_B2B_SHIPPING } : {}),
+      ...(process.env.TAX_RATE_BPS ? { taxRateBps: Number(process.env.TAX_RATE_BPS) } : {}),
+    }
+  : undefined;
+
 const app = buildApp({
-  backend: new OccBackend({
-    baseUrl: OCC_BASE_URL,
-    siteId: process.env.OCC_SITE_ID ?? "powertools",
-    tokenFor: async (account) => occTokens[account.id],
-  }),
+  backend,
   accounts,
   publicOrigin: PUBLIC_ORIGIN,
   storefrontOrigin: process.env.STOREFRONT_ORIGIN ?? "https://supplier.example",
   vendorNamespace: NAMESPACE,
   quoteSigner,
-  webhookSigner: generateWebhookSigner(process.env.WEBHOOK_SIGNING_ALG === "EdDSA" ? "EdDSA" : "ES256"),
-  ...(pgStores ?? {}),
+  webhookSigner,
+  ...(pgStores
+    ? { carts: pgStores.carts, checkouts: pgStores.checkouts, orders: pgStores.orders, quoteBook: pgStores.quoteBook, idempotency: pgStores.idempotency }
+    : {}),
   ...(oauthServer ? { oauthServer } : {}),
+  ...(agentPolicy ? { agentPolicy } : {}),
+  ...(checkoutCharges ? { checkoutCharges } : {}),
   ...(profileUrls && profileUrls.length > 0 ? { profileUrls } : {}),
   ...(process.env.REQUIRE_SIGNATURES === "1" || process.env.REQUIRE_SIGNATURES === "true" ? { requireSignatures: true } : {}),
   ...(process.env.ASYNC_PLACE_ORDER === "1" || process.env.ASYNC_PLACE_ORDER === "true" ? { asyncPlaceOrder: true } : {}),

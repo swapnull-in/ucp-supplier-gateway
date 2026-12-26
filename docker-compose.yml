@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ucp_gateway
+      POSTGRES_USER: ucp
+      POSTGRES_PASSWORD: ucp_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - ucp_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ucp -d ucp_gateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8080}
+      STOREFRONT_ORIGIN: ${STOREFRONT_ORIGIN:-https://supplier.example}
+      DATABASE_URL: postgres://ucp:ucp_dev_password@postgres:5432/ucp_gateway
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}
+      QUOTE_SIGNING_ALG: ${QUOTE_SIGNING_ALG:-EdDSA}
+      REQUIRE_SIGNATURES: ${REQUIRE_SIGNATURES:-0}
+      ASYNC_PLACE_ORDER: ${ASYNC_PLACE_ORDER:-0}
+      QUOTE_ONLY: ${QUOTE_ONLY:-0}
+    ports:
+      - "8080:8080"
+
+volumes:
+  ucp_pgdata:

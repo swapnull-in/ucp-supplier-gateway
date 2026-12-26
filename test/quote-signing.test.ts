@@ -41,14 +41,19 @@ describe("canonicalJson (RFC 8785 subset) and URL normalization", () => {
     expect(canonicalJson([1, undefined, true, null])).toBe("[1,null,true,null]");
   });
 
-  it("rejects non-finite numbers", () => {
+  it("rejects non-finite numbers and lone UTF-16 surrogates", () => {
     expect(() => canonicalJson(Number.NaN)).toThrow(/Non-finite/);
     expect(() => canonicalJson(Number.POSITIVE_INFINITY)).toThrow(/Non-finite/);
+    expect(() => canonicalJson("\uD800")).toThrow(/surrogate/);
+    expect(() => canonicalJson("\uDC00")).toThrow(/surrogate/);
+    expect(() => canonicalJson({ "\uD800": 1 })).toThrow(/surrogate/);
+    // Valid surrogate pair (emoji) is allowed.
+    expect(canonicalJson("😀")).toBe('"😀"');
   });
 
-  it("normalizes profile URLs: lowercases scheme/host, drops default port and fragment, keeps query", () => {
-    expect(normalizeProfileUrl("HTTPS://AGENTS.Supplier.Example:443/.well-known/ucp?seller=acme#top")).toBe(
-      "https://agents.supplier.example/.well-known/ucp?seller=acme",
+  it("normalizes profile URLs (RFC 3986 §6.2.2): lowercases scheme/host, drops default port and fragment, normalizes percent-encoding", () => {
+    expect(normalizeProfileUrl("HTTPS://AGENTS.Supplier.Example:443/.well-known/ucp?sellerId=a%7Eb%2fc#top")).toBe(
+      "https://agents.supplier.example/.well-known/ucp?sellerId=a~b%2Fc",
     );
     expect(normalizeProfileUrl("http://localhost:8080/.well-known/ucp")).toBe("http://localhost:8080/.well-known/ucp");
   });

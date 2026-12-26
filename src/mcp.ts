@@ -79,7 +79,7 @@ export function registerMcp(
   app: FastifyInstance,
   path: string,
   restBase: string,
-  serverInfo = { name: "ucp-supplier-gateway", version: "0.4.0" },
+  serverInfo = { name: "ucp-supplier-gateway", version: "0.5.0" },
   internalDispatchToken?: string,
 ) {
   app.post(path, async (req, reply) => {

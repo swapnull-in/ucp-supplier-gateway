@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { BuyerAccount } from "../backend/types.js";
+import type { OAuthStore, PersistedOAuthCode, PersistedOAuthToken } from "../store/postgres.js";
 import {
   type AccountGrant,
   type AccountResolver,
@@ -44,35 +45,34 @@ export interface OAuthServerOptions {
   accounts?: Readonly<Record<string, BuyerAccount>>;
   /** Optional admin token required to approve POST /oauth/authorize in non-interactive mode. */
   adminToken?: string;
+  /** Optional durable store (e.g. `PostgresOAuthStore`). Defaults to in-memory. */
+  store?: OAuthStore;
   codeTtlMs?: number;
   accessTokenTtlMs?: number;
   refreshTokenTtlMs?: number;
   now?: () => Date;
 }
 
-interface AuthCodeRecord {
-  clientId: string;
-  redirectUri: string;
-  codeChallenge: string;
-  account: BuyerAccount;
-  scopes: string[];
-  expiresAt: number;
-}
-
-interface TokenRecord {
-  clientId: string;
-  account: BuyerAccount;
-  scopes: string[];
-  expiresAt: number;
-  pairedRefreshToken?: string;
-  pairedAccessToken?: string;
+class InMemoryOAuthStore implements OAuthStore {
+  readonly #codes = new Map<string, PersistedOAuthCode>();
+  readonly #tokens = new Map<string, PersistedOAuthToken>();
+  async putCode(rec: PersistedOAuthCode) { this.#codes.set(rec.code, rec); }
+  async consumeCode(code: string) {
+    const rec = this.#codes.get(code);
+    this.#codes.delete(code);
+    return rec;
+  }
+  async putToken(rec: PersistedOAuthToken) { this.#tokens.set(`${rec.kind}:${rec.token}`, rec); }
+  async getToken(token: string, kind: "access" | "refresh") { return this.#tokens.get(`${kind}:${token}`); }
+  async deleteToken(token: string) {
+    this.#tokens.delete(`access:${token}`);
+    this.#tokens.delete(`refresh:${token}`);
+  }
 }
 
 export class OAuthIdentityServer implements AccountResolver {
   readonly #clients = new Map<string, OAuthClient>();
-  readonly #codes = new Map<string, AuthCodeRecord>();
-  readonly #accessTokens = new Map<string, TokenRecord>();
-  readonly #refreshTokens = new Map<string, TokenRecord>();
+  readonly #store: OAuthStore;
   readonly #now: () => Date;
   readonly #codeTtlMs: number;
   readonly #accessTtlMs: number;
@@ -80,6 +80,7 @@ export class OAuthIdentityServer implements AccountResolver {
 
   constructor(readonly opts: OAuthServerOptions) {
     for (const c of opts.clients) this.#clients.set(c.clientId, c);
+    this.#store = opts.store ?? new InMemoryOAuthStore();
     this.#now = opts.now ?? (() => new Date());
     this.#codeTtlMs = opts.codeTtlMs ?? 5 * 60_000;
     this.#accessTtlMs = opts.accessTokenTtlMs ?? 3600_000;
@@ -103,17 +104,17 @@ export class OAuthIdentityServer implements AccountResolver {
 
   /** Resolves an OAuth-issued bearer token for UCP requests. */
   async resolve(bearerToken: string): Promise<AccountGrant | undefined> {
-    const rec = this.#accessTokens.get(bearerToken);
+    const rec = await this.#store.getToken(bearerToken, "access");
     if (!rec) return undefined;
     if (this.#now().getTime() >= rec.expiresAt) {
-      this.#accessTokens.delete(bearerToken);
+      await this.#store.deleteToken(bearerToken);
       return undefined;
     }
     return { account: rec.account, scopes: [...rec.scopes] };
   }
 
   /** Issues a single-use authorization code after validating client, redirect URI, scopes and PKCE. */
-  authorize(input: {
+  async authorize(input: {
     clientId: string;
     redirectUri: string;
     responseType: string;
@@ -121,7 +122,7 @@ export class OAuthIdentityServer implements AccountResolver {
     codeChallengeMethod: string;
     scope?: string;
     account: BuyerAccount;
-  }): { ok: true; code: string; scopes: string[] } | { ok: false; error: string; description: string } {
+  }): Promise<{ ok: true; code: string; scopes: string[] } | { ok: false; error: string; description: string }> {
     const client = this.#clients.get(input.clientId);
     if (!client) return { ok: false, error: "invalid_client", description: "Unknown client_id" };
     if (!client.redirectUris.includes(input.redirectUri)) {
@@ -140,7 +141,8 @@ export class OAuthIdentityServer implements AccountResolver {
       return { ok: false, error: "invalid_scope", description: `Unsupported scope(s): ${invalid.join(", ") || "empty"}` };
     }
     const code = `code_${randomBytes(24).toString("base64url")}`;
-    this.#codes.set(code, {
+    await this.#store.putCode({
+      code,
       clientId: client.clientId,
       redirectUri: input.redirectUri,
       codeChallenge: input.codeChallenge,
@@ -152,19 +154,18 @@ export class OAuthIdentityServer implements AccountResolver {
   }
 
   /** Exchanges a single-use authorization code (with PKCE S256 verification) for tokens. */
-  exchangeCode(input: {
+  async exchangeCode(input: {
     clientId: string;
     clientSecret?: string;
     code: string;
     redirectUri: string;
     codeVerifier: string;
-  }): { ok: true; tokens: TokenResponse } | { ok: false; status: number; error: string; description: string } {
+  }): Promise<{ ok: true; tokens: TokenResponse } | { ok: false; status: number; error: string; description: string }> {
     const authErr = this.#verifyClient(input.clientId, input.clientSecret);
     if (authErr) return authErr;
 
-    const record = this.#codes.get(input.code);
     // Single-use: consume immediately so replays always fail.
-    this.#codes.delete(input.code);
+    const record = await this.#store.consumeCode(input.code);
     if (!record) return { ok: false, status: 400, error: "invalid_grant", description: "Unknown or already-used authorization code" };
     if (this.#now().getTime() >= record.expiresAt) return { ok: false, status: 400, error: "invalid_grant", description: "Authorization code expired" };
     if (record.clientId !== input.clientId || record.redirectUri !== input.redirectUri) {
@@ -173,44 +174,44 @@ export class OAuthIdentityServer implements AccountResolver {
     if (!input.codeVerifier || !verifyPkceS256(input.codeVerifier, record.codeChallenge)) {
       return { ok: false, status: 400, error: "invalid_grant", description: "PKCE code_verifier mismatch" };
     }
-    return { ok: true, tokens: this.#mintPair(input.clientId, record.account, record.scopes) };
+    return { ok: true, tokens: await this.#mintPair(input.clientId, record.account, record.scopes) };
   }
 
   /** Rotates a refresh token: invalidates the old pair and issues a new access + refresh token. */
-  refresh(input: {
+  async refresh(input: {
     clientId: string;
     clientSecret?: string;
     refreshToken: string;
-  }): { ok: true; tokens: TokenResponse } | { ok: false; status: number; error: string; description: string } {
+  }): Promise<{ ok: true; tokens: TokenResponse } | { ok: false; status: number; error: string; description: string }> {
     const authErr = this.#verifyClient(input.clientId, input.clientSecret);
     if (authErr) return authErr;
 
-    const record = this.#refreshTokens.get(input.refreshToken);
+    const record = await this.#store.getToken(input.refreshToken, "refresh");
     if (!record) return { ok: false, status: 400, error: "invalid_grant", description: "Unknown or revoked refresh token" };
     if (this.#now().getTime() >= record.expiresAt) {
-      this.#refreshTokens.delete(input.refreshToken);
+      await this.#store.deleteToken(input.refreshToken);
       return { ok: false, status: 400, error: "invalid_grant", description: "Refresh token expired" };
     }
     if (record.clientId !== input.clientId) {
       return { ok: false, status: 400, error: "invalid_grant", description: "Refresh token belongs to another client" };
     }
     // Rotate: revoke previous refresh and paired access token.
-    this.#refreshTokens.delete(input.refreshToken);
-    if (record.pairedAccessToken) this.#accessTokens.delete(record.pairedAccessToken);
-    return { ok: true, tokens: this.#mintPair(input.clientId, record.account, record.scopes) };
+    await this.#store.deleteToken(input.refreshToken);
+    if (record.pairToken) await this.#store.deleteToken(record.pairToken);
+    return { ok: true, tokens: await this.#mintPair(input.clientId, record.account, record.scopes) };
   }
 
   /** RFC 7009 token revocation (idempotent). */
-  revoke(token: string): void {
-    const access = this.#accessTokens.get(token);
+  async revoke(token: string): Promise<void> {
+    const access = await this.#store.getToken(token, "access");
     if (access) {
-      this.#accessTokens.delete(token);
-      if (access.pairedRefreshToken) this.#refreshTokens.delete(access.pairedRefreshToken);
+      await this.#store.deleteToken(token);
+      if (access.pairToken) await this.#store.deleteToken(access.pairToken);
     }
-    const refresh = this.#refreshTokens.get(token);
+    const refresh = await this.#store.getToken(token, "refresh");
     if (refresh) {
-      this.#refreshTokens.delete(token);
-      if (refresh.pairedAccessToken) this.#accessTokens.delete(refresh.pairedAccessToken);
+      await this.#store.deleteToken(token);
+      if (refresh.pairToken) await this.#store.deleteToken(refresh.pairToken);
     }
   }
 
@@ -223,23 +224,27 @@ export class OAuthIdentityServer implements AccountResolver {
     return undefined;
   }
 
-  #mintPair(clientId: string, account: BuyerAccount, scopes: string[]): TokenResponse {
+  async #mintPair(clientId: string, account: BuyerAccount, scopes: string[]): Promise<TokenResponse> {
     const nowMs = this.#now().getTime();
     const accessToken = `at_${randomBytes(32).toString("base64url")}`;
     const refreshToken = `rt_${randomBytes(32).toString("base64url")}`;
-    this.#accessTokens.set(accessToken, {
+    await this.#store.putToken({
+      token: accessToken,
+      kind: "access",
       clientId,
       account,
       scopes,
+      pairToken: refreshToken,
       expiresAt: nowMs + this.#accessTtlMs,
-      pairedRefreshToken: refreshToken,
     });
-    this.#refreshTokens.set(refreshToken, {
+    await this.#store.putToken({
+      token: refreshToken,
+      kind: "refresh",
       clientId,
       account,
       scopes,
+      pairToken: accessToken,
       expiresAt: nowMs + this.#refreshTtlMs,
-      pairedAccessToken: accessToken,
     });
     return {
       access_token: accessToken,
@@ -324,7 +329,7 @@ export function registerOAuthRoutes(app: FastifyInstance, server: OAuthIdentityS
     if (!account) {
       return reply.code(400).send({ error: "invalid_request", error_description: "Valid account_id is required" });
     }
-    const res = server.authorize({
+    const res = await server.authorize({
       clientId: b.client_id ?? "",
       redirectUri: b.redirect_uri ?? "",
       responseType: b.response_type ?? "",
@@ -345,7 +350,7 @@ export function registerOAuthRoutes(app: FastifyInstance, server: OAuthIdentityS
     const { clientId, clientSecret } = extractClientAuth(req, b);
     const grantType = b.grant_type;
     if (grantType === "authorization_code") {
-      const res = server.exchangeCode({
+      const res = await server.exchangeCode({
         clientId,
         ...(clientSecret !== undefined ? { clientSecret } : {}),
         code: b.code ?? "",
@@ -356,7 +361,7 @@ export function registerOAuthRoutes(app: FastifyInstance, server: OAuthIdentityS
       return reply.header("cache-control", "no-store").code(200).send(res.tokens);
     }
     if (grantType === "refresh_token") {
-      const res = server.refresh({
+      const res = await server.refresh({
         clientId,
         ...(clientSecret !== undefined ? { clientSecret } : {}),
         refreshToken: b.refresh_token ?? "",
@@ -369,7 +374,7 @@ export function registerOAuthRoutes(app: FastifyInstance, server: OAuthIdentityS
 
   app.post<{ Body: Record<string, string> }>("/oauth/revoke", async (req, reply) => {
     const token = req.body?.token;
-    if (typeof token === "string" && token.length > 0) server.revoke(token);
+    if (typeof token === "string" && token.length > 0) await server.revoke(token);
     return reply.code(200).send({});
   });
 }

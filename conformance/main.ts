@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { type ConformanceConfig, formatReport, gatewayAdminHooks, runConformance } from "./runner.js";
 
-export const USAGE = `Usage: ucp-quote-conformance --origin <https://business.example> --token <buyer access token> --item SKU:QTY [--item SKU:QTY]
+export const USAGE = `Usage: ucp-quote-conformance --origin <https://business.example> [--profile-url <url>] --token <buyer access token> --item SKU:QTY [--item SKU:QTY]
        [--proposal <subtotal>] [--admin-token <token> --account-id <id>] [--place-orders] [--agent-profile <url>] [--json]
 
 Checks a UCP Business against the quote extension proposed in UCP #929 (draft schema: PR #930).
@@ -13,6 +13,7 @@ export async function main(argv: string[], schemas?: ConformanceConfig["schemas"
     args: argv,
     options: {
       origin: { type: "string" },
+      "profile-url": { type: "string" },
       token: { type: "string" },
       item: { type: "string", multiple: true },
       proposal: { type: "string" },
@@ -43,6 +44,7 @@ export async function main(argv: string[], schemas?: ConformanceConfig["schemas"
 
   const results = await runConformance({
     origin: values.origin,
+    ...(values["profile-url"] ? { profileUrl: values["profile-url"] } : {}),
     token: values.token,
     agentProfile: values["agent-profile"]!,
     items,

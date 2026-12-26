@@ -51,10 +51,13 @@ export interface QuoteSigner {
   sign(statement: QuoteStatement): QuoteSignature;
 }
 
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 /**
  * RFC 8785 JSON Canonicalization Scheme (JCS) serializer for the subset of JSON values used in
  * protocol statements (objects, arrays, strings, safe integers/finite numbers, booleans, null).
- * Object keys are sorted by UTF-16 code units; undefined object properties are omitted.
+ * Object keys are sorted by UTF-16 code units; undefined object properties are omitted; lone
+ * UTF-16 surrogates are rejected per RFC 8785 §3.2.2.2.
  */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === "boolean") return JSON.stringify(value);
@@ -62,29 +65,69 @@ export function canonicalJson(value: unknown): string {
     if (!Number.isFinite(value)) throw new Error("Non-finite number in canonical JSON");
     return Object.is(value, -0) ? "0" : JSON.stringify(value);
   }
-  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "string") {
+    if (LONE_SURROGATE.test(value)) throw new Error("Lone UTF-16 surrogate in canonical JSON");
+    return JSON.stringify(value);
+  }
   if (Array.isArray(value)) return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
   if (typeof value === "object") {
     const obj = value as Record<string, unknown>;
     const keys = Object.keys(obj)
       .filter((k) => obj[k] !== undefined)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+    return `{${keys.map((k) => {
+      if (LONE_SURROGATE.test(k)) throw new Error("Lone UTF-16 surrogate in canonical JSON key");
+      return `${JSON.stringify(k)}:${canonicalJson(obj[k])}`;
+    }).join(",")}}`;
   }
   throw new Error(`Unsupported value type in canonical JSON: ${typeof value}`);
 }
 
+/** RFC 3986 §6.2.2 percent-encoding normalization: decode unreserved octets, uppercase hex digits. */
+function normalizePercentEncoding(segment: string): string {
+  return segment.replace(/%([0-9a-fA-F]{2})/g, (_match, hex: string) => {
+    const code = Number.parseInt(hex, 16);
+    const isUnreserved =
+      (code >= 0x41 && code <= 0x5a) || // A-Z
+      (code >= 0x61 && code <= 0x7a) || // a-z
+      (code >= 0x30 && code <= 0x39) || // 0-9
+      code === 0x2d || code === 0x2e || code === 0x5f || code === 0x7e; // - . _ ~
+    return isUnreserved ? String.fromCharCode(code) : `%${hex.toUpperCase()}`;
+  });
+}
+
 /**
- * Normalizes a UCP profile URL for `profile_urls` comparison:
+ * Normalizes a UCP profile URL for `profile_urls` comparison (RFC 3986 §6.2.2):
  * lowercases scheme and host, removes default ports (:443 for https, :80 for http),
- * strips any fragment, and preserves pathname and query string.
+ * normalizes percent-encoding in pathname and query, strips any fragment.
  */
 export function normalizeProfileUrl(raw: string): string {
   const url = new URL(raw);
   url.hash = "";
-  return url.toString();
+  const pathname = normalizePercentEncoding(url.pathname);
+  const search = url.search ? normalizePercentEncoding(url.search) : "";
+  return `${url.protocol}//${url.host}${pathname}${search}`;
 }
 
+/** Returns true when `sig` uses the JWS JSON General Serialization carrier (`{ payload, signatures[] }`). */
+export function isJwsJsonGeneral(sig: unknown): sig is QuoteSignature {
+  if (!sig || typeof sig !== "object") return false;
+  const env = sig as { payload?: unknown; signatures?: unknown };
+  return typeof env.payload === "string" && env.payload.length > 0 && Array.isArray(env.signatures) && env.signatures.length > 0;
+}
+
+/** Compares only the immutable terms of two signed quote statements (ignoring status / re-signing). */
+export function sameQuoteTerms(a: QuoteStatement, b: QuoteStatement): boolean {
+  const normLines = (items: readonly { id: string; quantity: number }[]) =>
+    [...items].map((l) => ({ id: l.id, quantity: l.quantity })).sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  return (
+    a.id === b.id &&
+    a.currency === b.currency &&
+    a.subtotal === b.subtotal &&
+    Date.parse(a.expires_at) === Date.parse(b.expires_at) &&
+    canonicalJson(normLines(a.line_items)) === canonicalJson(normLines(b.line_items))
+  );
+}
 /** Canonicalizes a list of profile URLs: normalized, deduplicated, sorted. */
 export function normalizeProfileUrls(urls: readonly string[]): string[] {
   return [...new Set(urls.map(normalizeProfileUrl))].sort();

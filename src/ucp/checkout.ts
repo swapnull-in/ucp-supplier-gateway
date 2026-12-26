@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { LineRequest, PricedLine, PricedLines, PricingMessage } from "../pricing.js";
 import { type QuoteState, quoteAdjustment, toUcpQuote } from "./quote.js";
 import { UCP_VERSION } from "./schemas.js";
+import { type CheckoutChargesConfig, computeCheckoutCharges } from "./shipping.js";
 
 // UCP Checkout and Order for account buyers, paid on account under the Payment Terms extension
 // (dev.ucp.common.payment.terms), with the #929 quote carried from Cart to Checkout to Order.
@@ -21,6 +22,8 @@ export interface Checkout {
   quote: QuoteState;
   state: CheckoutState;
   selectedTermId: string;
+  /** Optional selected shipping option id when shipping charges are enabled. */
+  selectedShippingId?: string;
   /** Total under the selected term in the last response, to report `payment_term_changed`. */
   reportedTermTotal?: number;
   /** Optional backend error from a failed async completion attempt, reported once as recoverable. */
@@ -186,7 +189,13 @@ const termChanged = (content: string): PricingMessage => ({ type: "warning", cod
  * selection if one was sent, and reports `payment_term_changed` whenever the amount due under the
  * selected term differs from the last response, whatever caused it (terms.md; #929 §8).
  */
-export function priceCheckout(checkout: Checkout, priced: PricedLines, selection?: string): PricedCheckout {
+export function priceCheckout(
+  checkout: Checkout,
+  priced: PricedLines,
+  selection?: string,
+  chargesConfig?: CheckoutChargesConfig,
+  shippingSelection?: string,
+): PricedCheckout {
   const messages: PricingMessage[] = [];
   if (selection !== undefined && selection !== checkout.selectedTermId) {
     if (TERM_OFFERS.some((t) => t.id === selection)) {
@@ -196,11 +205,26 @@ export function priceCheckout(checkout: Checkout, priced: PricedLines, selection
       messages.push(termChanged(`Payment term ${selection} isn't offered for this checkout; ${checkout.selectedTermId} stays selected.`));
     }
   }
+  if (shippingSelection !== undefined) checkout.selectedShippingId = shippingSelection;
 
   const totals: Total[] = [{ type: "subtotal", amount: priced.subtotal }];
   const adjustment = checkout.quotable ? quoteAdjustment(checkout.quote, priced.subtotal) : undefined;
   if (adjustment !== undefined) totals.push({ type: "quote", display_text: "Quoted price adjustment", amount: adjustment });
-  const base = priced.subtotal + (adjustment ?? 0);
+  const goodsBase = priced.subtotal + (adjustment ?? 0);
+
+  let chargesTotal = 0;
+  if (chargesConfig) {
+    const charges = computeCheckoutCharges(goodsBase, chargesConfig, checkout.selectedShippingId);
+    if (charges.shipping) {
+      totals.push({ type: "fulfillment", display_text: charges.shipping.title, amount: charges.shipping.amount });
+      chargesTotal += charges.shipping.amount;
+    }
+    if (charges.tax > 0) {
+      totals.push({ type: "tax", display_text: "Tax", amount: charges.tax });
+      chargesTotal += charges.tax;
+    }
+  }
+  const base = goodsBase + chargesTotal;
 
   let terms: PaymentTerm[] = [];
   let termTotal = base;

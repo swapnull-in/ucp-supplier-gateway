@@ -108,6 +108,8 @@ describe("conformance runner catches broken Businesses", () => {
 
   it("fails a Business that projects quote lifecycle state onto the Order", async () => {
     const proxy = await proxyServer(origin, (body) => {
+      // Strip signatures so the proxy's alternate origin doesn't trip profile_urls binding inside Q-CO.
+      if (body.quote?.signature) delete body.quote.signature;
       if (typeof body.checkout_id === "string" && body.quote) body.quote = { ...body.quote, status: "accepted" };
       return body;
     });
@@ -158,6 +160,34 @@ describe("conformance runner catches broken Businesses", () => {
     expect(r["Q-SIG"]!.outcome).toBe("skip");
     expect(r["Q-SIG-IMMUT"]!.outcome).toBe("skip");
     await proxy.close();
+  });
+
+  it("skips Q-SIG cleanly for an unrecognized signature format (e.g. PairRail compact token)", async () => {
+    const proxy = await proxyServer(origin, (body) => {
+      if (body.quote?.signature) body.quote.signature = { token: "eyJhbGciOiJFUzI1NiJ9.e30.abc" };
+      return body;
+    });
+    const r = byId(await runConformance({ ...config(), fetch: proxy.fetch }));
+    expect(r["Q-SIG"]!.outcome).toBe("skip");
+    expect(r["Q-SIG"]!.detail).toContain("unrecognized");
+    await proxy.close();
+  });
+
+  it("passes profileUrl with query string intact for discovery", async () => {
+    const seenUrls: string[] = [];
+    const customFetch: typeof fetch = (input, init) => {
+      seenUrls.push(input.toString());
+      const u = new URL(input.toString());
+      return fetch(new URL(u.pathname, origin), init);
+    };
+    const results = await runConformance({
+      ...config(),
+      profileUrl: `${origin}/.well-known/ucp?sellerId=acme`,
+      fetch: customFetch,
+    });
+    expect(seenUrls[0]).toBe(`${origin}/.well-known/ucp?sellerId=acme`);
+    // The gateway's signed quote only lists /.well-known/ucp (without query), so Q-SIG properly flags wrong_profile.
+    expect(byId(results)["Q-SIG"]!.detail).toContain("wrong_profile");
   });
 
   it("fails Q-SIG when the response subtotal differs from the signed payload", async () => {

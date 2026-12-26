@@ -14,6 +14,8 @@ import { errorResponse } from "./ucp/catalog.js";
 import { type PlatformKeyResolver, createProfileKeyResolver, verifyHttpRequestSignature } from "./ucp/http-signatures.js";
 import { CompositeAccountResolver, type OAuthIdentityServer, registerOAuthRoutes } from "./ucp/oauth.js";
 import type { WebhookSigner } from "./ucp/order-webhooks.js";
+import type { AgentPolicy } from "./ucp/policy.js";
+import type { CheckoutChargesConfig } from "./ucp/shipping.js";
 import { businessProfile } from "./ucp/profile.js";
 import { type QuotePolicy, ThresholdQuotePolicy } from "./ucp/quote.js";
 import { servedQuoteSchema } from "./ucp/quote-schema.js";
@@ -54,6 +56,10 @@ export interface AppOptions {
   webhookSigner?: WebhookSigner;
   /** Optional OAuth 2.0 identity linking server (RFC 8414 + PKCE S256). */
   oauthServer?: OAuthIdentityServer;
+  /** Optional supplier-controlled agent policy (rate limits, quote-only, SKU rules, spend cap, audit). */
+  agentPolicy?: AgentPolicy;
+  /** Optional deterministic B2B shipping and tax configuration for Checkout totals. */
+  checkoutCharges?: CheckoutChargesConfig;
   /** Test-only overrides for webhook delivery. */
   webhookFetch?: typeof fetch;
   allowInsecureWebhookHttp?: boolean;
@@ -124,6 +130,23 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     }
   });
 
+  // Supplier-controlled agent access policy (rate limits, quote-only mode, SKU rules, audit).
+  if (opts.agentPolicy) {
+    const policy = opts.agentPolicy;
+    app.addHook("preHandler", async (req, reply) => {
+      const pathname = req.url.split("?")[0] ?? req.url;
+      if (!pathname.startsWith(`${SHOPPING_BASE}/`) || pathname.startsWith(`${SHOPPING_BASE}/schemas/`)) return;
+      if (req.headers["x-ucp-internal-mcp"] === internalMcpToken) return;
+      const bearer = typeof req.headers.authorization === "string" ? /^Bearer\s+(\S+)$/i.exec(req.headers.authorization)?.[1] : undefined;
+      const callerKey = bearer ?? (typeof req.headers["ucp-agent"] === "string" ? req.headers["ucp-agent"] : "anonymous");
+      const decision = policy.checkRequest({ caller: callerKey, method: req.method, path: pathname, body: req.body });
+      if (!decision.allowed) {
+        if (decision.retryAfterSeconds !== undefined) reply.header("retry-after", String(decision.retryAfterSeconds));
+        return reply.code(decision.status).send(errorResponse(decision.code, decision.message));
+      }
+    });
+  }
+
   const profileUrls = normalizeProfileUrls(opts.profileUrls ?? [`${opts.publicOrigin}/.well-known/ucp`]);
 
   const accounts = opts.oauthServer ? new CompositeAccountResolver([opts.oauthServer, opts.accounts]) : opts.accounts;
@@ -176,6 +199,8 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     checkoutTtlMs: opts.checkoutTtlMs ?? DAY_MS,
     businessProfileUrl: profileUrls[0]!,
     ...(opts.asyncPlaceOrder ? { asyncPlaceOrder: true } : {}),
+    ...(opts.agentPolicy ? { agentPolicy: opts.agentPolicy } : {}),
+    ...(opts.checkoutCharges ? { checkoutCharges: opts.checkoutCharges } : {}),
     ...(opts.webhookSigner ? { webhookSigner: opts.webhookSigner } : {}),
     ...(opts.webhookFetch ? { webhookFetch: opts.webhookFetch } : {}),
     ...(opts.allowInsecureWebhookHttp ? { allowInsecureWebhookHttp: true } : {}),

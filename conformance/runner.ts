@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DRAFT_QUOTE_ID, loadDraftQuoteSchema } from "../src/ucp/quote-schema.js";
-import { type PublicJwk, canonicalJson, verifyQuoteSignature } from "../src/ucp/quote-signing.js";
+import { type PublicJwk, isJwsJsonGeneral, sameQuoteTerms, verifyQuoteSignature } from "../src/ucp/quote-signing.js";
 import { UcpSchemas } from "../src/ucp/schemas.js";
 
 // Black-box conformance checks for the UCP quote extension proposed in #929 (draft schema:
@@ -29,6 +29,8 @@ export interface BusinessHooks {
 export interface ConformanceConfig {
   /** Origin of the Business, e.g. https://agents.supplier.example (its /.well-known/ucp is read). */
   origin: string;
+  /** Full profile URL (including any query string, e.g. ?sellerId=...) when different from ${origin}/.well-known/ucp. */
+  profileUrl?: string;
   /** Identity-linked access token for a test buyer account. */
   token: string;
   /** Platform profile URL sent in UCP-Agent. */
@@ -66,7 +68,7 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
   const record = (id: string, title: string, ref: string, outcome: Outcome, detail = "") => results.push({ id, title, ref, outcome, detail });
 
   // Discovery
-  const discoveryUrl = new URL("/.well-known/ucp", cfg.origin).toString();
+  const discoveryUrl = cfg.profileUrl ?? new URL("/.well-known/ucp", cfg.origin).toString();
   const profileRes = await http(discoveryUrl);
   const profile = (await profileRes.json()) as Json;
   const profileKeys: PublicJwk[] = Array.isArray(profile.keys) ? profile.keys : [];
@@ -182,12 +184,30 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
     // Q-SIG & Q-SIG-IMMUT (optional #929 Dec 2026 signed quotations)
     if (q.signature === undefined) {
       record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "skip", "quote.signature not present (optional)");
-      record("Q-SIG-IMMUT", "A quotation's signature stays identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "quote.signature not present (optional)");
+      record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "quote.signature not present (optional)");
+    } else if (!isJwsJsonGeneral(q.signature)) {
+      // Until #930 picks a carrier format, skip unrecognized formats (e.g. compact JWS in quote.signature.token).
+      record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "skip", "unrecognized quote.signature format (expected JWS JSON General Serialization)");
+      record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG skipped");
     } else if (profileKeys.length === 0) {
       record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "fail", "quote.signature present, but profile publishes no keys[]");
-      record("Q-SIG-IMMUT", "A quotation's signature stays identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG failed");
+      record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG failed");
     } else {
       const responseItems = (quoted.line_items ?? []).map((li: Json) => ({ id: li.item.id as string, quantity: li.quantity as number }));
+      const checkCopy = (cart: Json) =>
+        verifyQuoteSignature({
+          signature: cart.quote?.signature,
+          profileKeys,
+          discoveryProfileUrl: discoveryUrl,
+          ...(requiredKids ? { requiredKids } : {}),
+          expected: {
+            id: cart.quote?.id,
+            subtotal: cart.quote?.subtotal,
+            currency: cart.currency,
+            ...(cart.quote?.expires_at !== undefined ? { expires_at: cart.quote.expires_at } : {}),
+            line_items: (cart.line_items ?? []).map((li: Json) => ({ id: li.item.id as string, quantity: li.quantity as number })),
+          },
+        });
       const sigCheck = verifyQuoteSignature({
         signature: q.signature,
         profileKeys,
@@ -203,20 +223,27 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
       });
       if (sigCheck.ok) {
         record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "pass", `verified ${sigCheck.verifiedAlgs.join(", ")}`);
-        const expectedSig = canonicalJson(q.signature);
+        // Re-signing on read or non-deterministic ES256 is allowed: verify each copy and compare immutable terms only.
         const sigImmutProblems: string[] = [];
-        if (canonicalJson(accepted.quote?.signature) !== expectedSig) sigImmutProblems.push("signature changed on accept");
-        if (canonicalJson(read.quote?.signature) !== expectedSig) sigImmutProblems.push("signature changed on GET");
-        if (accepted.quote?.expires_at !== undefined && Date.parse(accepted.quote.expires_at) !== Date.parse(q.expires_at)) {
-          sigImmutProblems.push(`expires_at changed on accept (${q.expires_at} -> ${accepted.quote.expires_at})`);
+        for (const [label, copy] of [["accepted", accepted], ["GET", read]] as const) {
+          if (copy.quote?.signature === undefined) {
+            sigImmutProblems.push(`${label} missing signature`);
+            continue;
+          }
+          const copyCheck = checkCopy(copy);
+          if (!copyCheck.ok || !copyCheck.statement) {
+            sigImmutProblems.push(`${label} failed (${copyCheck.reason}: ${copyCheck.detail})`);
+          } else if (!sameQuoteTerms(sigCheck.statement!, copyCheck.statement)) {
+            sigImmutProblems.push(`${label} signed different terms or expires_at`);
+          }
         }
-        record("Q-SIG-IMMUT", "A quotation's signature stays identical across quoted, accepted and GET", "proposed in #929 thread", sigImmutProblems.length ? "fail" : "pass", sigImmutProblems.join("; "));
+        record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", sigImmutProblems.length ? "fail" : "pass", sigImmutProblems.join("; "));
       } else if (sigCheck.reason === "unsupported_only") {
         record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "skip", sigCheck.detail ?? "no supported alg");
-        record("Q-SIG-IMMUT", "A quotation's signature stays identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG skipped");
+        record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG skipped");
       } else {
         record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "fail", `${sigCheck.reason}: ${sigCheck.detail}`);
-        record("Q-SIG-IMMUT", "A quotation's signature stays identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG failed");
+        record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG failed");
       }
     }
 
@@ -316,15 +343,23 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
     if (!quotedCheckout.id) coProblems.push(`create from cart failed: ${firstMessage(quotedCheckout)}`);
     else {
       if (quotedCheckout.quote?.status !== "quoted" || quotedCheckout.quote?.id !== quotedCart.quote.id) coProblems.push(`quoted cart became ${JSON.stringify(quotedCheckout.quote)}`);
-      if (quotedCart.quote.signature !== undefined && canonicalJson(quotedCheckout.quote?.signature) !== canonicalJson(quotedCart.quote.signature)) {
-        coProblems.push("quoted signature changed on conversion to Checkout");
+      if (isJwsJsonGeneral(quotedCart.quote.signature) && profileKeys.length > 0) {
+        const a = verifyQuoteSignature({ signature: quotedCart.quote.signature, profileKeys, discoveryProfileUrl: discoveryUrl });
+        const b = verifyQuoteSignature({ signature: quotedCheckout.quote?.signature, profileKeys, discoveryProfileUrl: discoveryUrl });
+        if (!a.ok || !b.ok || !a.statement || !b.statement || !sameQuoteTerms(a.statement, b.statement)) {
+          coProblems.push("quoted signature terms changed on conversion to Checkout");
+        }
       }
     }
     if (!acceptedCheckout) coProblems.push("couldn't accept a quotation to convert");
     else {
       if (acceptedCheckout.quote?.status !== "accepted" || acceptedCheckout.quote?.id !== accepted.quote.id) coProblems.push(`accepted cart became ${JSON.stringify(acceptedCheckout.quote)}`);
-      if (accepted.quote.signature !== undefined && canonicalJson(acceptedCheckout.quote?.signature) !== canonicalJson(accepted.quote.signature)) {
-        coProblems.push("accepted signature changed on conversion to Checkout");
+      if (isJwsJsonGeneral(accepted.quote.signature) && profileKeys.length > 0) {
+        const a = verifyQuoteSignature({ signature: accepted.quote.signature, profileKeys, discoveryProfileUrl: discoveryUrl });
+        const b = verifyQuoteSignature({ signature: acceptedCheckout.quote?.signature, profileKeys, discoveryProfileUrl: discoveryUrl });
+        if (!a.ok || !b.ok || !a.statement || !b.statement || !sameQuoteTerms(a.statement, b.statement)) {
+          coProblems.push("accepted signature terms changed on conversion to Checkout");
+        }
       }
       const entries = (acceptedCheckout.totals ?? []).filter((t: Json) => t.type === "quote");
       if (entries.length !== 1) coProblems.push(`${entries.length} quote entries on the Checkout`);

@@ -17,7 +17,9 @@ import {
 } from "./checkout.js";
 import { errorResponse } from "./catalog.js";
 import { type WebhookSigner, sendOrderWebhook } from "./order-webhooks.js";
+import type { AgentPolicy } from "./policy.js";
 import { type QuoteRequest, advanceQuote } from "./quote.js";
+import type { CheckoutChargesConfig } from "./shipping.js";
 
 export interface CheckoutDeps extends CartDeps {
   checkouts: CheckoutStore;
@@ -26,6 +28,10 @@ export interface CheckoutDeps extends CartDeps {
   checkoutTtlMs: number;
   /** When true and `backend.placeOrder` exists, Complete returns `complete_in_progress` and finishes asynchronously. */
   asyncPlaceOrder?: boolean;
+  /** Optional supplier-controlled agent policy (checked for order spend caps). */
+  agentPolicy?: AgentPolicy;
+  /** Optional deterministic shipping & tax calculation for Checkout totals. */
+  checkoutCharges?: CheckoutChargesConfig;
   /** Optional signer for RFC 9421 outbound order event webhooks. */
   webhookSigner?: WebhookSigner;
   /** Business profile URL advertised in webhook `UCP-Agent` headers. */
@@ -55,7 +61,7 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
     const external = await lookupExternal(deps, quote);
     const step = advanceQuote(checkout.quote, quote, quoteContext(deps, priced, caller, deps.now(), external));
     checkout.quote = step.state;
-    const result = priceCheckout(checkout, priced, selection);
+    const result = priceCheckout(checkout, priced, selection, deps.checkoutCharges);
     if (checkout.quotable) checkout.reportedTermTotal = result.termTotal;
     await deps.checkouts.save(checkout);
     await syncCart(checkout);
@@ -183,6 +189,10 @@ export function registerCheckoutRoutes(app: FastifyInstance, base: string, deps:
       }
       const unseen =[...current.messages, ...current.result.messages].some((m) => UNSEEN_CHANGES.has(m.code));
       if (current.result.status !== "ready_for_complete" || unseen) return { statusCode: 200, body: current.body };
+      if (deps.agentPolicy) {
+        const cap = deps.agentPolicy.checkOrderTotal(current.result.termTotal, caller.owner);
+        if (!cap.allowed) return { statusCode: cap.status, body: errorResponse(cap.code, cap.message) };
+      }
 
       const now = deps.now();
       const offer = TERM_OFFERS.find((t) => t.id === checkout.selectedTermId)!;

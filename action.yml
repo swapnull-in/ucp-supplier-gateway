@@ -8,6 +8,9 @@ inputs:
   origin:
     description: Origin of the UCP Business (its /.well-known/ucp is read)
     required: true
+  profile-url:
+    description: Full UCP profile URL (including any query string) when different from <origin>/.well-known/ucp
+    required: false
   token:
     description: Identity-linked access token for a test buyer account (pass it from a secret)
     required: true
@@ -37,6 +40,7 @@ runs:
     - shell: bash
       env:
         UCPC_ORIGIN: ${{ inputs.origin }}
+        UCPC_PROFILE_URL: ${{ inputs.profile-url }}
         UCPC_TOKEN: ${{ inputs.token }}
         UCPC_ITEMS: ${{ inputs.items }}
         UCPC_PROPOSAL: ${{ inputs.proposal }}
@@ -49,6 +53,7 @@ runs:
       run: |
         set -euo pipefail
         args=(--origin "$UCPC_ORIGIN" --token "$UCPC_TOKEN")
+        if [ -n "$UCPC_PROFILE_URL" ]; then args+=(--profile-url "$UCPC_PROFILE_URL"); fi
         for item in $UCPC_ITEMS; do args+=(--item "$item"); done
         if [ -n "$UCPC_PROPOSAL" ]; then args+=(--proposal "$UCPC_PROPOSAL"); fi
         if [ -n "$UCPC_ADMIN_TOKEN" ] && [ -n "$UCPC_ACCOUNT_ID" ]; then args+=(--admin-token "$UCPC_ADMIN_TOKEN" --account-id "$UCPC_ACCOUNT_ID"); fi
