@@ -57,8 +57,10 @@ export class InMemoryCheckoutStore implements CheckoutStore {
   }
 
   async openForCart(cartId: string): Promise<Checkout | undefined> {
-    for (const c of this.#checkouts.values()) if (c.cartId === cartId && c.state === "open") return c;
-    return undefined;
+    // Expired sessions keep their "open" state. Prefer the last one created for this Cart.
+    let latest: Checkout | undefined;
+    for (const c of this.#checkouts.values()) if (c.cartId === cartId && c.state === "open") latest = c;
+    return latest;
   }
 
   async save(checkout: Checkout): Promise<void> {

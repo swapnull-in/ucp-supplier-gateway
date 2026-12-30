@@ -112,6 +112,64 @@ describe("Cart to Checkout", () => {
     expect(second.body.id).toBe(first.body.id);
   });
 
+  it("refuses a proposal on a linked Cart without showing a price that vanishes on reconversion", async () => {
+    const cart = (await call("POST", "/ucp/carts", { line_items: lines(10), quote: { proposal: { subtotal: 47_500 } } })).body;
+    const ref = { cart_id: cart.id };
+    const first = { ...ACME, "idempotency-key": "first" };
+    const co = (await call("POST", "/ucp/checkout-sessions", ref, first)).body;
+    const update = { line_items: lines(10), quote: { proposal: { subtotal: 47_000 } } };
+    const refused = await call("PUT", `/ucp/carts/${cart.id}`, update);
+    expect(refused.status).toBe(200);
+    expect(refused.body).toMatchObject({ quote: cart.quote, totals: cart.totals });
+    expect(refused.body.messages ?? []).toContainEqual(expect.objectContaining({
+      type: "error", code: "quote_unavailable", severity: "recoverable", path: "$.quote", content: expect.stringMatching(/checkout/i),
+    }));
+    const read = (await call("GET", `/ucp/carts/${cart.id}`)).body;
+    const reopened = await call("POST", "/ucp/checkout-sessions", ref, { ...ACME, "idempotency-key": "reopen" });
+    expect(reopened.status).toBe(200);
+    expect(reopened.body.id).toBe(co.id);
+    for (const body of [read, reopened.body]) {
+      expect(body.quote).toEqual(cart.quote);
+      expect(totalOf(body, "quote")).toBe(-500);
+      expect(totalOf(body, "total")).toBe(47_500);
+    }
+
+    const changed = (await call("PUT", `/ucp/checkout-sessions/${co.id}`, update)).body;
+    expect(changed.quote).toMatchObject({ status: "accepted", subtotal: 47_000 });
+    expect(changed.quote.id).not.toBe(cart.quote.id);
+    // Retrying the original Create replays its snapshot without undoing the new quotation.
+    expect((await call("POST", "/ucp/checkout-sessions", ref, first)).body).toEqual(co);
+    expect((await call("GET", `/ucp/carts/${cart.id}`)).body.quote).toEqual(changed.quote);
+  });
+
+  it("refuses acceptance and mixed line changes until the linked Checkout is canceled", async () => {
+    const cart = (await call("POST", "/ucp/carts", { line_items: lines(10), quote: { proposal: {} } })).body;
+    const co = (await call("POST", "/ucp/checkout-sessions", { cart_id: cart.id })).body;
+    const url = `/ucp/carts/${cart.id}`;
+    const quote = { accepted_id: cart.quote.id };
+    for (const quantity of [10, 20]) {
+      const refused = (await call("PUT", url, { line_items: lines(quantity), quote })).body;
+      expect(refused.quote).toEqual(cart.quote);
+      expect(refused.messages ?? []).toContainEqual(expect.objectContaining({ code: "quote_unavailable" }));
+      expect((await call("GET", url)).body.line_items).toEqual(cart.line_items);
+    }
+    expect((await call("GET", `/ucp/checkout-sessions/${co.id}`)).body.quote).toEqual(cart.quote);
+    await call("POST", `/ucp/checkout-sessions/${co.id}/cancel`);
+    expect((await call("PUT", url, { line_items: lines(10), quote })).body.quote.status).toBe("accepted");
+  });
+
+  it("refuses Cart proposals again after an expired Checkout is replaced", async () => {
+    const cart = await acceptedCart();
+    const ref = { cart_id: cart.id };
+    await call("POST", "/ucp/checkout-sessions", ref);
+    clock = new Date(clock.getTime() + 24 * 3600_000);
+    const propose = () => call("PUT", `/ucp/carts/${cart.id}`, { line_items: lines(10), quote: { proposal: {} } });
+    expect((await propose()).body.quote.status).toBe("quoted");
+    const next = await call("POST", "/ucp/checkout-sessions", ref);
+    expect((await propose()).body.messages ?? []).toContainEqual(expect.objectContaining({ code: "quote_unavailable" }));
+    expect((await call("POST", "/ucp/checkout-sessions", ref)).body.id).toBe(next.body.id);
+  });
+
   it("reflects Checkout changes back to the Cart while they are linked", async () => {
     const cart = await acceptedCart();
     const co = (await call("POST", "/ucp/checkout-sessions", { cart_id: cart.id, line_items: [] })).body;

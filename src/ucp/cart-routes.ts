@@ -7,6 +7,7 @@ import { type LineRequest, lineBinding, priceLines } from "../pricing.js";
 import { type AccountResolver, SCOPE_CART_MANAGE } from "./accounts.js";
 import { type Cart, type CartStore, toUcpCart } from "./cart.js";
 import { errorResponse } from "./catalog.js";
+import type { CheckoutStore } from "./checkout.js";
 import { type ExternalQuote, type QuotePolicy, type QuoteRequest, advanceQuote, answerPending, withdrawQuote } from "./quote.js";
 import type { QuoteBook } from "./quote-book.js";
 import { type QuoteSigner, buildQuoteStatement } from "./quote-signing.js";
@@ -15,6 +16,7 @@ export interface CartDeps {
   backend: CommerceBackend;
   accounts: AccountResolver;
   carts: CartStore;
+  checkouts: CheckoutStore;
   idempotency: IdempotencyStore;
   quotePolicy: QuotePolicy;
   /** Quotations issued outside carts, acceptable on a cart by id. */
@@ -93,6 +95,19 @@ export function registerCartRoutes(app: FastifyInstance, base: string, deps: Car
     return idempotent(req, reply, deps, `${caller.owner}|cart.update:${req.params.id}`, async () => {
       const cart = await ownCart(req.params.id, caller.owner, deps);
       if (!cart) return { statusCode: 404, body: errorResponse("not_found", "Cart not found") };
+      // The linked Checkout owns the quote (#929). Refuse the whole update before replacing
+      // lines, since changing them could invalidate the quotation we're keeping.
+      if (input.quote?.proposal || input.quote?.accepted_id) {
+        const checkout = await deps.checkouts.openForCart(cart.id);
+        if (checkout && deps.now() < checkout.expiresAt) {
+          const products = await deps.backend.getProducts(cart.lines.map((l) => l.itemId), caller.account);
+          const body = toUcpCart(cart, priceLines(cart.lines, products), [{
+            type: "error", code: "quote_unavailable", severity: "recoverable", path: "$.quote",
+            content: "Cart unchanged. Update the linked Checkout to propose a price or accept a quotation.",
+          }], deps.quoteCapability);
+          return { statusCode: 200, body };
+        }
+      }
       // Update is a full replacement of the line items (cart/index.md, Update Cart).
       const products = await deps.backend.getProducts(input.lines.map((l) => l.itemId), caller.account);
       const priced = priceLines(input.lines, products);

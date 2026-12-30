@@ -5,7 +5,6 @@ import { SCOPE_CHECKOUT_MANAGE, SCOPE_ORDER_READ } from "./accounts.js";
 import { type CartDeps, type Caller, identify, idempotent, lookupExternal, parseCartBody, quoteContext } from "./cart-routes.js";
 import {
   type Checkout,
-  type CheckoutStore,
   DEFAULT_TERM_ID,
   type OrderFulfillmentEvent,
   type OrderStore,
@@ -22,7 +21,6 @@ import { type QuoteRequest, advanceQuote } from "./quote.js";
 import type { CheckoutChargesConfig } from "./shipping.js";
 
 export interface CheckoutDeps extends CartDeps {
-  checkouts: CheckoutStore;
   orders: OrderStore;
   storefrontOrigin: string;
   checkoutTtlMs: number;

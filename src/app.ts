@@ -179,6 +179,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     backend: opts.backend,
     accounts,
     carts: opts.carts ?? new InMemoryCartStore(),
+    checkouts: opts.checkouts ?? new InMemoryCheckoutStore(),
     idempotency: opts.idempotency ?? new InMemoryIdempotencyStore(),
     quotePolicy: opts.quotePolicy ?? new ThresholdQuotePolicy(),
     quoteBook: opts.quoteBook ?? new InMemoryQuoteBook(),
@@ -193,7 +194,6 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   registerCartRoutes(app, SHOPPING_BASE, cartDeps);
   registerCheckoutRoutes(app, SHOPPING_BASE, {
     ...cartDeps,
-    checkouts: opts.checkouts ?? new InMemoryCheckoutStore(),
     orders: opts.orders ?? new InMemoryOrderStore(),
     storefrontOrigin: opts.storefrontOrigin,
     checkoutTtlMs: opts.checkoutTtlMs ?? DAY_MS,
